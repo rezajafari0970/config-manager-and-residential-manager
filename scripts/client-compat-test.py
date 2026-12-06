@@ -21,14 +21,28 @@ class FakeBox:
 
 class ClientGateTest(unittest.TestCase):
     def test_core_pin_cannot_survive_a_changed_binary(self):
-        with TemporaryDirectory() as td, patch.object(driver, 'PREFIX', 'crw'):
+        with TemporaryDirectory() as td:
             core = pathlib.Path(td) / 'core'
-            cache = pathlib.Path(td) / 'receipts'
             expected = hashlib.sha256(b'original').hexdigest()
             core.write_bytes(b'original')
-            self.assertTrue(driver.pinned_core(core, expected, cache))
-            core.write_bytes(b'modified')
-            self.assertFalse(driver.pinned_core(core, expected, cache))
+            core.chmod(0o644)
+            # CI runners cannot change the file's owner. Vary only that metadata;
+            # hashing, mode, inode and change timestamps come from the opened file.
+            real_fstat = driver.os.fstat
+            def file_stat(fd):
+                info = real_fstat(fd)
+                return SimpleNamespace(st_uid=owner, st_mode=info.st_mode, st_dev=info.st_dev,
+                                       st_ino=info.st_ino, st_size=info.st_size, st_ctime_ns=info.st_ctime_ns)
+            with patch.object(driver, 'os', SimpleNamespace(fstat=file_stat)):
+                owner = 1000
+                self.assertFalse(driver.pinned_core(core, expected))
+                owner = 0
+                self.assertTrue(driver.pinned_core(core, expected))
+                core.chmod(0o666)
+                self.assertFalse(driver.pinned_core(core, expected))
+                core.chmod(0o644)
+                core.write_bytes(b'modified')
+                self.assertFalse(driver.pinned_core(core, expected))
     def test_exact_bytes_no_repair_and_restore(self):
         body=b'{"security":"none","private-fixture":"unchanged"}'
         box=FakeBox()
