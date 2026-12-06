@@ -52,6 +52,12 @@ type Repository interface {
 	Recover(context.Context) error
 }
 
+// DispatchRepository reads the settings and a bounded hint about due sources
+// together. Claim still checks eligibility and grants the leases.
+type DispatchRepository interface {
+	DispatchSettings(context.Context, time.Time, int) (Settings, int, error)
+}
+
 // BatchRepository is an optional storage driver capability. Publication is still
 // revision/token fenced and atomic in Complete, never in StageBatch.
 type BatchRepository interface {

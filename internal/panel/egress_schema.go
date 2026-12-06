@@ -196,6 +196,34 @@ func (s *Store) ensureEgressIndexes() error {
 	return nil
 }
 
+// Adding a constant-default tail column is a metadata-only operation. Old
+// releases read and write named columns and can keep using the same database.
+func (s *Store) ensureEgressClaimReserve() error {
+	installed := func() (bool, error) {
+		var compatible bool
+		err := s.db.QueryRow(`SELECT upper(type)='BLOB' AND "notnull"=1 AND coalesce(upper(dflt_value),'')=? AND pk=0 AND hidden=0
+   FROM pragma_table_xinfo('egress_jobs') WHERE name='claim_reserve' COLLATE NOCASE`, "X''").Scan(&compatible)
+		if err == sql.ErrNoRows {
+			return false, nil
+		}
+		if err == nil && !compatible {
+			return false, fmt.Errorf("incompatible egress_jobs.claim_reserve column")
+		}
+		return compatible, err
+	}
+	if ready, err := installed(); ready || err != nil {
+		return err
+	}
+	_, err := s.db.Exec("ALTER TABLE egress_jobs ADD COLUMN claim_reserve BLOB NOT NULL DEFAULT X''")
+	if err != nil {
+		// A concurrent opener may have installed it between the check and ALTER.
+		if ready, check := installed(); check != nil || ready {
+			return check
+		}
+	}
+	return err
+}
+
 // P58 changes the meaning of health and required route coverage. Older binaries
 // must not consume this database. Evidence remains historical, never promoted.
 func (s *Store) migrateV32() error {

@@ -34,10 +34,25 @@ func RunSlot(ctx context.Context, q Queue, execute Execute, slot int, minimum, m
 			return
 		}
 		if e != nil || j == nil {
+			// A queue can distinguish resource contention or a shared gate
+			// from an actually empty/error response. Do not exponentially
+			// back off busy workers while a populated queue is waiting.
+			if e == nil {
+				if retry, ok := q.(interface{ RetryAfter() time.Duration }); ok && retry.RetryAfter() > 0 {
+					delay = min(maximum, max(minimum, retry.RetryAfter()))
+					continue
+				}
+			}
 			delay = min(maximum, max(minimum, delay*2))
 			continue
 		}
 		execute(ctx, slot, *j)
-		delay = minimum
+		if ctx.Err() != nil {
+			return
+		}
+		// Successful work proves the queue was populated. Claim the next
+		// item immediately instead of adding a fixed polling delay after
+		// every completed network test. Empty/error paths still back off.
+		delay = 0
 	}
 }

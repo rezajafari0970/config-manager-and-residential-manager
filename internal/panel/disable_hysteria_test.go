@@ -68,11 +68,20 @@ func TestDisableHysteriaReconcilesLegacySubscriptionsAndRetainedProfiles(t *test
 	exec("UPDATE conversion_results SET candidate_hash=? WHERE hash IN(SELECT raw_hash FROM memberships WHERE source_id=?)", template, good)
 	exec("INSERT INTO network_rotation_state(scope,cycle) VALUES('test-scope',1)")
 	exec("INSERT INTO network_rotation_queue VALUES('test-scope',1,?)", template)
+	before, err := egressMetricState(ctx, s.db)
+	if err != nil {
+		t.Fatal(err)
+	}
 	for i := 0; i < 2; i++ {
 		if err := s.reconcileDisabledProtocols(); err != nil {
 			t.Fatal(err)
 		}
 	}
+	after, err := egressMetricState(ctx, s.db)
+	if err != nil || before.Registered != after.Registered {
+		t.Fatalf("replacing a representative changed registrations: %d -> %d, err=%v", before.Registered, after.Registered, err)
+	}
+	count(0, "SELECT count(*) FROM metadata WHERE key='egress-representative-registration-floor'")
 	count(1, "SELECT count(*) FROM memberships WHERE source_id=?", source)
 	count(1, "SELECT stored_count FROM sources WHERE id=?", source)
 	count(1, "SELECT count(*) FROM conversion_results WHERE hash IN(SELECT raw_hash FROM memberships WHERE source_id=?)", source)

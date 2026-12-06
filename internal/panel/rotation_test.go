@@ -15,6 +15,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/rezajafari0970/config-manager-and-residential-manager/internal/repair"
 )
 
 func seedRotation(t *testing.T, s *Store, start, count int) map[string][]byte {
@@ -291,11 +293,14 @@ func TestRotationHTTPNonConsumingRequestsAndExactSingleJSON(t *testing.T) {
 	for i := 0; i < 4; i++ {
 		rr := httptest.NewRecorder()
 		handler.ServeHTTP(rr, httptest.NewRequest(http.MethodGet, path, nil))
-		hash := rr.Header().Get("X-Content-SHA256")
-		if rr.Code != 200 || rr.Header().Get("Content-Type") != "text/plain; charset=utf-8" || rr.Header().Get("Content-Disposition") != "inline" || rr.Header().Get("Cache-Control") != "no-store" {
+		hash := rr.Header().Get("X-Candidate-SHA256")
+		if rr.Header().Get("X-Content-SHA256") != repair.Digest(rr.Body.Bytes()) {
+			t.Fatal("incorrect transmitted digest")
+		}
+		if rr.Code != 200 || rr.Header().Get("Content-Type") != "text/plain; charset=utf-8" || !strings.HasPrefix(rr.Header().Get("Content-Disposition"), "inline;") || rr.Header().Get("Cache-Control") != "no-store" {
 			t.Fatal("HTTP contract")
 		}
-		if !bytes.Equal(rr.Body.Bytes(), append(append([]byte(nil), expected[hash]...), '\n')) || bytes.Count(rr.Body.Bytes(), []byte{'\n'}) != 1 {
+		if !bytes.Equal(rr.Body.Bytes(), append(expectedUnknownExport(t, expected[hash]), '\n')) || bytes.Count(rr.Body.Bytes(), []byte{'\n'}) != 1 {
 			t.Fatal("not exact single line")
 		}
 		if i < 3 {

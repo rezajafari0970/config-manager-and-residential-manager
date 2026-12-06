@@ -1,8 +1,8 @@
 package panel
 
 import (
-	"bytes"
 	"context"
+	"encoding/json"
 	"io"
 	"log"
 	"time"
@@ -37,10 +37,33 @@ func (s *Store) migrateV43() error {
 	return tx.Commit()
 }
 
+// Small steady-state batches only need ownership checks for the few hashes
+// missing a current preparation. On bursts rank the complete ownership view.
+const preparationJoins = ` LEFT JOIN template_preparations p ON p.hash=i.hash JOIN conversion_jobs j ON j.hash=i.hash LEFT JOIN conversion_results r ON r.hash=i.hash`
+const preparationNeeded = `(r.connection='passed' AND r.valid_until>CAST(unixepoch('subsec')*1000 AS INTEGER) AND r.candidate_hash=r.runtime_hash AND coalesce(p.candidate_hash,'')!=r.candidate_hash) OR coalesce(p.version,'')!=?1 OR (p.code='original_blob_unavailable' AND p.prepared<?2) OR (j.token='' AND EXISTS(SELECT 1 FROM conversion_receipts c WHERE c.candidate_hash=p.candidate_hash AND c.version=p.version AND c.engine=p.engine AND c.valid_until>CAST(unixepoch('subsec')*1000 AS INTEGER) AND (coalesce(r.tested,0)<c.tested OR coalesce(r.version,'')!=c.version)))`
+
+func currentPreparationOwner(hashExpr string) string {
+	return conversionOwnershipScope(hashExpr) + " SELECT " + currentConversionMember +
+		" OR EXISTS(SELECT 1 FROM egress_eligible e WHERE e.hash=(SELECT hash FROM target)))"
+}
+
+var preparationDueSQL = `WITH attributed(hash) AS MATERIALIZED (
+	SELECT raw_hash FROM memberships UNION SELECT hash FROM egress_jobs WHERE state='RESIDENTIAL'
+), needs(hash,prepared) AS MATERIALIZED (
+	SELECT i.hash,coalesce(p.prepared,0) FROM attributed i ` + preparationJoins + `
+	WHERE ` + preparationNeeded + ` LIMIT 17
+)
+SELECT hash FROM (
+	SELECT n.hash,n.prepared FROM needs n
+	WHERE (SELECT count(*) FROM needs)<17 AND ` + currentPreparationOwner("n.hash") + `
+	UNION ALL SELECT i.hash,coalesce(p.prepared,0) FROM conversion_inputs i ` + preparationJoins + `
+	WHERE (SELECT count(*) FROM needs)=17 AND (` + preparationNeeded + `)
+) ORDER BY prepared,hash LIMIT 128`
+
 // A bounded batch releases the DB reader before decrypting or formatting. Blob
 // references are pinned until the ownership-checked insert commits, including GC.
 func (s *Store) PrepareBatch(ctx context.Context) (int, error) {
-	rows, e := s.workerReader().QueryContext(ctx, `SELECT i.hash FROM conversion_inputs i LEFT JOIN template_preparations p ON p.hash=i.hash LEFT JOIN conversion_jobs j ON j.hash=i.hash LEFT JOIN conversion_results r ON r.hash=i.hash WHERE coalesce(p.version,'')!=? OR (p.code='original_blob_unavailable' AND p.prepared<?) OR (j.token='' AND EXISTS(SELECT 1 FROM conversion_receipts c WHERE c.candidate_hash=p.candidate_hash AND c.version=p.version AND c.engine=p.engine AND c.valid_until>CAST(unixepoch('subsec')*1000 AS INTEGER) AND (coalesce(r.tested,0)<c.tested OR coalesce(r.version,'')!=c.version))) ORDER BY coalesce(p.prepared,0),i.hash LIMIT 128`, convert.Version, time.Now().Add(-time.Minute).UnixMilli())
+	rows, e := s.workerReader().QueryContext(ctx, preparationDueSQL, convert.Version, time.Now().Add(-time.Minute).UnixMilli())
 	if e != nil {
 		return 0, e
 	}
@@ -100,7 +123,7 @@ func (s *Store) PrepareBatch(ctx context.Context) (int, error) {
 			if c.Engine != "" {
 				engine = c.Engine
 			}
-			ref, err := s.vault.Put(ctx, bytes.NewReader(c.Config))
+			ref, err := s.vault.PutBytes(ctx, c.Config)
 			if err != nil {
 				return 0, err
 			}
@@ -125,7 +148,17 @@ func (s *Store) PrepareBatch(ctx context.Context) (int, error) {
 	if _, err = tx.ExecContext(ctx, "UPDATE conversion_settings SET enabled=enabled WHERE id=1"); err != nil {
 		return 0, err
 	}
-	liveRows, err := tx.QueryContext(ctx, "SELECT i.hash FROM conversion_inputs i JOIN conversion_jobs j ON j.hash=i.hash")
+	liveQuery := "SELECT i.hash FROM conversion_inputs i JOIN conversion_jobs j ON j.hash=i.hash"
+	var liveArgs []any
+	if len(hashes) <= 16 {
+		raw, err := json.Marshal(hashes)
+		if err != nil {
+			return 0, err
+		}
+		liveQuery = "SELECT j.hash FROM json_each(?) selected CROSS JOIN conversion_jobs j ON j.hash=selected.value WHERE " + currentPreparationOwner("j.hash")
+		liveArgs = []any{string(raw)}
+	}
+	liveRows, err := tx.QueryContext(ctx, liveQuery, liveArgs...)
 	if err != nil {
 		return 0, err
 	}
@@ -155,6 +188,17 @@ func (s *Store) PrepareBatch(ctx context.Context) (int, error) {
 		if !live[v.hash] {
 			continue
 		}
+		// A concurrent successful probe owns the exact tested template.
+		var verified int
+		if err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM conversion_results WHERE hash=? AND version=? AND connection='passed' AND core='passed' AND valid_until>? AND candidate_hash=runtime_hash)`, v.hash, convert.Version, now).Scan(&verified); err != nil {
+			return 0, err
+		}
+		if verified != 0 {
+			if _, err = tx.ExecContext(ctx, `INSERT INTO template_preparations SELECT r.hash,r.version,r.candidate_hash,r.code,coalesce(json_extract(e.metadata,'$.engine'),'xray'),r.rule,r.tested FROM conversion_results r JOIN conversion_evidence e ON e.hash=r.hash WHERE r.hash=? ON CONFLICT(hash) DO UPDATE SET version=excluded.version,candidate_hash=excluded.candidate_hash,code=excluded.code,engine=excluded.engine,rule=excluded.rule,prepared=excluded.prepared`, v.hash); err != nil {
+				return 0, err
+			}
+			continue
+		}
 		if _, err = statement.ExecContext(ctx, v.hash, convert.Version, v.candidate, v.code, v.engine, v.rule, now); err != nil {
 			return 0, err
 		}
@@ -179,18 +223,30 @@ func (s *Store) PrepareBatch(ctx context.Context) (int, error) {
 	return len(hashes), nil
 }
 
+// The expiry index and a bounded index walk avoid a writer grant and sorting
+// every receipt when both cleanup conditions are false. A due batch uses the
+// same authoritative deletion, with the latest committed rows under the writer.
+func (s *Store) prunePreparationReceipts(ctx context.Context, now int64) error {
+	var due bool
+	err := s.workerReader().QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM conversion_receipts WHERE valid_until<=?1)
+ OR EXISTS(SELECT 1 FROM conversion_receipts LIMIT 1 OFFSET 10000)`, now).Scan(&due)
+	if err != nil || !due {
+		return err
+	}
+	release, err := s.operations.acquire(ctx, false)
+	if err != nil {
+		return err
+	}
+	defer release()
+	_, err = s.db.ExecContext(ctx, "DELETE FROM conversion_receipts WHERE valid_until<=? OR rowid IN(SELECT rowid FROM conversion_receipts ORDER BY tested DESC LIMIT -1 OFFSET 10000)", now)
+	return err
+}
+
 func (s *Store) RunPreparer(ctx context.Context) {
 	lastCleanup := time.Time{}
-	for ctx.Err() == nil {
-		if time.Since(lastCleanup) > time.Minute {
-			release, e := s.operations.acquire(ctx, false)
-			if e == nil {
-				_, e = s.db.ExecContext(ctx, "DELETE FROM conversion_receipts WHERE valid_until<=? OR rowid IN(SELECT rowid FROM conversion_receipts ORDER BY tested DESC LIMIT -1 OFFSET 10000)", time.Now().UnixMilli())
-				release()
-				if e == nil {
-					lastCleanup = time.Now()
-				}
-			}
+	for s.backgroundIO.wait(ctx, time.Second) {
+		if time.Since(lastCleanup) > time.Minute && s.prunePreparationReceipts(ctx, time.Now().UnixMilli()) == nil {
+			lastCleanup = time.Now()
 		}
 		n, e := s.PrepareBatch(ctx)
 		if e != nil && ctx.Err() == nil {

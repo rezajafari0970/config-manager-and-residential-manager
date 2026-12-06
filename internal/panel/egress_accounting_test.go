@@ -106,6 +106,23 @@ func TestEgressAccountingPartitionsAndOutputUnits(t *testing.T) {
 		t.Fatal("disabled dispatcher advertised work", queue, renewal)
 	}
 
+	// Withdrawing an accepted representative keeps its one retained identity
+	// in inventory. Two memberships for the same identity still count once.
+	newExportSource(t, s, "accounting-duplicate", sourceURI(251), sourceURI(252), sourceURI(253), sourceURI(254), sourceURI(255), sourceURI(256))
+	exec("DELETE FROM memberships WHERE raw_hash=?", hashes[0])
+	inventory, err = readEgressInventoryCounts(frozen, q)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var withdrawn, retainedWithdrawn int
+	if err := q.QueryRowContext(frozen, `SELECT count(*),count(*) FILTER(WHERE j.ever_accepted=1)
+ FROM egress_inventory j JOIN egress_unique u ON u.hash=j.hash
+ WHERE NOT EXISTS(SELECT 1 FROM memberships m WHERE m.artifact_id=u.identity)`).Scan(&withdrawn, &retainedWithdrawn); err != nil {
+		t.Fatal(err)
+	}
+	if withdrawn != 1 || retainedWithdrawn != 1 || inventory.total != 6 || inventory.withdrawn != withdrawn || inventory.retainedWithdrawn != retainedWithdrawn {
+		t.Fatalf("membership accounting: inventory=%+v independent withdrawal counts=%d/%d", inventory, withdrawn, retainedWithdrawn)
+	}
 }
 
 func TestEgressDueAcceptedUsesReservedEarlyRenewal(t *testing.T) {

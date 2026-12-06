@@ -50,25 +50,39 @@ func (s *Server) rawAll(w http.ResponseWriter, r *http.Request) {
 type rawScope struct {
 	source, id, axis, group string
 	datacenterRejected      bool
-	side                    bool
-	sideTemplates           bool
 }
 
-func (s *Store) verifiedRawEntries(ctx context.Context, q readQuerier, scope rawScope) ([]networkEntry, error) {
-	if scope.sideTemplates {
-		return sideTemplateEntries(ctx, q)
-	}
-	if scope.side {
-		return sideExportEntries(ctx, q, false)
-	}
+func (s *Store) verifiedRawEntries(ctx context.Context, q readQuerier, scope rawScope, identities ...string) ([]networkEntry, error) {
 	if scope.datacenterRejected {
 		return datacenterRejectedEntries(ctx, q)
 	}
+	entries, err := s.ordinaryRawEntries(ctx, q, scope, identities...)
+	if err != nil || len(entries) == 0 {
+		return entries, err
+	}
+	candidates := make(map[string]string, len(entries))
+	for _, n := range entries {
+		candidates[n.Hash] = n.CandidateHash
+	}
+	countries, err := s.exportExitCountries(ctx, q, candidates, scope.axis, scope.group)
+	if err != nil {
+		return nil, err
+	}
+	for i := range entries {
+		entries[i].ExportCountry = countries[entries[i].Hash]
+	}
+	return entries, nil
+}
+
+func (s *Store) ordinaryRawEntries(ctx context.Context, q readQuerier, scope rawScope, identities ...string) ([]networkEntry, error) {
 	if scope.axis != "" {
-		all, err := s.networkEntries(ctx, q, scope.axis, scope.group)
+		all, err := s.scopedNetworkEntries(ctx, q, scope.axis, scope.group, identities, true)
 		return healthyNetworkEntries(all, readStamp(ctx)), err
 	}
-	rows, err := querySourceIdentityConversions(ctx, q, scope.source, scope.id, 0, true)
+	if scope.id != "" {
+		identities = []string{scope.id}
+	}
+	rows, err := queryScopedConversions(ctx, q, scope.source, identities, "", 0, true, true)
 	if err != nil {
 		return nil, err
 	}
@@ -116,13 +130,14 @@ func (s *Server) tryVerifiedRaw(w http.ResponseWriter, r *http.Request, scope ra
 	defer spool.Close()
 	writer := io.MultiWriter(spool.file, spool.digest)
 	size := 0
+	var singleFilename string
 	delivered := make([]networkEntry, 0, len(entries))
 	for _, n := range entries {
 		if ctx.Err() != nil {
 			return true
 		}
 		body, err := s.store.openExportBlob(n.Hash)
-		if errors.Is(err, ErrNotFound) && !scope.datacenterRejected && !scope.side {
+		if errors.Is(err, ErrNotFound) && !scope.datacenterRejected {
 			continue
 		}
 		if err != nil {
@@ -134,6 +149,14 @@ func (s *Server) tryVerifiedRaw(w http.ResponseWriter, r *http.Request, scope ra
 		if err != nil || len(b) > repair.MaxBytes || repair.Digest(b) != n.Hash {
 			http.Error(w, "invalid input; retry", 503)
 			return true
+		}
+		b, err = renderCountryExport(b, n.ExportCountry)
+		if err != nil {
+			http.Error(w, "unable to label verified input", http.StatusServiceUnavailable)
+			return true
+		}
+		if scope.id != "" {
+			singleFilename = rawExportFilename(b, n.ExportCountry)
 		}
 		if len(delivered) > 0 {
 			if _, err = writer.Write([]byte{'\n'}); err != nil {
@@ -178,17 +201,19 @@ func (s *Server) tryVerifiedRaw(w http.ResponseWriter, r *http.Request, scope ra
 	}
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	w.Header().Set("Content-Disposition", "inline")
+	if scope.id != "" && len(delivered) == 1 {
+		setExportTitle(w, countryExportLabel(delivered[0].ExportCountry), singleFilename)
+		w.Header().Set("X-Raw-SHA256", delivered[0].Hash)
+	}
 	w.Header().Set("Content-Length", strconv.Itoa(size))
 	w.Header().Set("X-Content-SHA256", spool.Hash())
 	w.Header().Set("X-Config-Count", strconv.Itoa(len(delivered)))
-	framing := "original-bytes; one-LF-between-members"
+	framing := "country-labeled; one-LF-between-members"
 	if scope.axis != "" {
 		framing += "; final-LF"
 	}
 	w.Header().Set("X-Raw-Framing", framing)
-	if scope.side {
-		w.Header().Set("X-Verification-Scope", sideVerificationScope)
-	} else if scope.datacenterRejected {
+	if scope.datacenterRejected {
 		w.Header().Set("X-Verification-Scope", "ads-datacenter-rejection")
 	} else {
 		w.Header().Set("X-Verification-Scope", "verified-current-source-members")
@@ -211,7 +236,11 @@ func (s *Store) verifiedSnapshotCurrent(ctx context.Context, scope rawScope, del
 	if _, err = tx.ExecContext(ctx, "UPDATE metadata SET value=value WHERE key='key-check'"); err != nil {
 		return false, err
 	}
-	current, err := s.verifiedRawEntries(ctx, tx, scope)
+	ids := make([]string, len(delivered))
+	for i := range delivered {
+		ids[i] = delivered[i].ID
+	}
+	current, err := s.verifiedRawEntries(ctx, tx, scope, ids...)
 	if err != nil || !networkSnapshotCurrent(delivered, current) {
 		return false, err
 	}

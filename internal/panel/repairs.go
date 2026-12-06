@@ -41,7 +41,10 @@ func saveRepair(ctx context.Context, tx *sql.Tx, item collect.Item) error {
 	if e != nil {
 		return e
 	}
-	_, e = tx.ExecContext(ctx, `INSERT INTO repairs VALUES(?,?,?,?,?,?) ON CONFLICT(raw_hash) DO UPDATE SET candidate_hash=excluded.candidate_hash,size=excluded.size,status=excluded.status,report=excluded.report,version=excluded.version`, item.Hash, item.Candidate.Hash, item.Candidate.Size, item.Repair.Status, string(b), item.Repair.Version)
+	_, e = tx.ExecContext(ctx, `INSERT INTO repairs VALUES(?,?,?,?,?,?) ON CONFLICT(raw_hash) DO UPDATE SET candidate_hash=excluded.candidate_hash,size=excluded.size,status=excluded.status,report=excluded.report,version=excluded.version
+ WHERE repairs.candidate_hash IS NOT excluded.candidate_hash
+ OR repairs.size IS NOT excluded.size OR repairs.status IS NOT excluded.status
+ OR repairs.report IS NOT excluded.report OR repairs.version IS NOT excluded.version`, item.Hash, item.Candidate.Hash, item.Candidate.Size, item.Repair.Status, string(b), item.Repair.Version)
 	return e
 }
 

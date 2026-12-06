@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"io"
 	"net/http/httptest"
+	"slices"
 	"testing"
 	"time"
 
@@ -19,6 +20,8 @@ func TestPreparedExportRefreshesRevokedSnapshotBeforePublishing(t *testing.T) {
 }
 
 func testExportRefresh(t *testing.T, raw bool) {
+	// Pin the country of the synthetic exit recorded by classifyFixture.
+	testExportGeo(t, map[string]string{"5.9.1.2": "DE"})
 	s := testStore(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -79,13 +82,78 @@ func testExportRefresh(t *testing.T, raw bool) {
 		if e != nil {
 			t.Fatal(e)
 		}
-		if !bytes.Equal(rr.Body.Bytes(), append(want, '\n')) {
+		if !bytes.Equal(rr.Body.Bytes(), append(expectedCountryExport(t, want, "🇩🇪 Germany"), '\n')) {
 			t.Fatal("revoked raw published")
 		}
 		return
 	}
+	body, e := s.vault.Open(rows[1].Candidate)
+	if e != nil {
+		t.Fatal(e)
+	}
+	b, e := io.ReadAll(body)
+	body.Close()
+	if e != nil {
+		t.Fatal(e)
+	}
 	var profiles []json.RawMessage
-	if json.Unmarshal(rr.Body.Bytes(), &profiles) != nil || len(profiles) != 1 || repair.Digest(profiles[0]) != rows[1].Candidate {
+	if json.Unmarshal(rr.Body.Bytes(), &profiles) != nil || len(profiles) != 1 || !bytes.Equal(profiles[0], expectedCountryExport(t, b, "🇩🇪 Germany")) {
 		t.Fatal("revoked or partial template published")
+	}
+}
+
+func TestPreparedExportRechecksSelectedIdentities(t *testing.T) {
+	s := testStore(t)
+	ctx := context.Background()
+	source, _ := newExportSource(t, s, "subset", sourceURI(771), sourceURI(772), sourceURI(773))
+	classifyFixture(t, s)
+	all, err := s.scopedPreparedEntries(ctx, s.reader(), source, "xray", "cdn", "none")
+	if err != nil || len(all) != 3 {
+		t.Fatalf("initial eligible rows = %d, err = %v", len(all), err)
+	}
+
+	// A batched recheck must preserve canonical order and must handle
+	// simultaneous revocation of one captured entry without adding arrivals.
+	ids := []string{all[2].ID, all[0].ID}
+	selected, err := s.scopedPreparedEntries(ctx, s.reader(), source, "xray", "cdn", "none", ids...)
+	if err != nil || len(selected) != 2 || selected[0] != all[0] || selected[1] != all[2] {
+		t.Fatalf("unexpected subset %v, err = %v", selected, err)
+	}
+	if _, err = s.db.Exec("UPDATE network_classifications SET expires=0 WHERE raw_hash=?", all[0].Hash); err != nil {
+		t.Fatal(err)
+	}
+	selected, err = s.scopedPreparedEntries(ctx, s.reader(), source, "xray", "cdn", "none", ids...)
+	if err != nil || len(selected) != 1 || selected[0] != all[2] {
+		t.Fatalf("revoked membership still eligible or unselected ID returned: %v, err = %v", selected, err)
+	}
+}
+
+func TestSmallExportScopeMatchesGlobalAliasAndIdentityExclusions(t *testing.T) {
+	s := testStore(t)
+	ctx := context.Background()
+	source, _ := newExportSource(t, s, "alias-guards", sourceURI(781), sourceURI(782), sourceURI(783))
+	all, err := s.scopedPreparedEntries(ctx, s.reader(), source, "xray", "", "")
+	if err != nil || len(all) != 3 {
+		t.Fatalf("initial eligible rows = %d, err = %v", len(all), err)
+	}
+	ids := []string{all[2].ID, all[0].ID, all[1].ID}
+	historical := repair.Digest([]byte("withdrawn alias fixture"))
+	exec := func(q string, args ...any) {
+		t.Helper()
+		if _, err := s.db.Exec(q, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	exec("INSERT INTO egress_jobs(hash,kind,size,first_seen,last_seen) VALUES(?,'vless',1,1,1)", historical)
+	exec("INSERT INTO egress_owners(hash,identity,source) VALUES(?,?,?)", historical, all[0].ID, source)
+	exec("INSERT INTO egress_retirements(hash,reason,hits,at) VALUES(?,'fixture',1,1)", historical)
+	exec("INSERT INTO config_controls(id,action,expires,created) VALUES(?,'disabled',9999999999999,1)", all[1].ID)
+	global, err := s.scopedPreparedEntries(ctx, s.reader(), source, "xray", "", "")
+	if err != nil || len(global) != 1 || global[0] != all[2] {
+		t.Fatalf("global result = %v, err = %v", global, err)
+	}
+	scoped, err := s.scopedPreparedEntries(ctx, s.reader(), source, "xray", "", "", ids...)
+	if err != nil || !slices.Equal(scoped, global) {
+		t.Fatalf("scoped result = %v; global = %v; err = %v", scoped, global, err)
 	}
 }

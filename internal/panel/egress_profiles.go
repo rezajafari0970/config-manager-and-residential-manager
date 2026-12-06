@@ -11,9 +11,9 @@ import (
 
 // Counts use the same read snapshot and authoritative eligibility views as the
 // panel and exports. Profile counts may overlap; identity totals never do.
-func egressProfileSummary(ctx context.Context, q databaseQuery) (map[string]any, error) {
-	var complete, partial, published int
-	if err := q.QueryRowContext(ctx, `SELECT coalesce(sum(json_extract(decision,'$.ads_coverage')='ALL_TESTED'),0),coalesce(sum(json_extract(decision,'$.ads_coverage')='PARTIAL'),0),(SELECT count(*) FROM egress_export_eligible) FROM egress_eligible`).Scan(&complete, &partial, &published); err != nil {
+func egressProfileSummary(ctx context.Context, q databaseQuery, published int) (map[string]any, error) {
+	var complete, partial int
+	if err := q.QueryRowContext(ctx, `SELECT coalesce(sum(json_extract(decision,'$.ads_coverage')='ALL_TESTED'),0),coalesce(sum(json_extract(decision,'$.ads_coverage')='PARTIAL'),0) FROM egress_eligible`).Scan(&complete, &partial); err != nil {
 		return nil, err
 	}
 	rows, err := q.QueryContext(ctx, `SELECT p.value,count(*) FROM egress_eligible e,json_each(e.decision,'$.qualified_profiles') p GROUP BY p.value`)

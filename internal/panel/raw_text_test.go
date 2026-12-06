@@ -9,7 +9,7 @@ import (
 	"testing"
 )
 
-func TestRawAllPrintsOriginalBodiesAndRetiresZIP(t *testing.T) {
+func TestRawAllPrintsLabeledBodiesAndRetiresZIP(t *testing.T) {
 	s := testStore(t)
 	_, first := addConversion(t, s, " \n"+conversionSample+"\n ")
 	if err := s.CompleteProbe(context.Background(), conversionResult(first, 0, true)); err != nil {
@@ -34,7 +34,7 @@ func TestRawAllPrintsOriginalBodiesAndRetiresZIP(t *testing.T) {
 		if e != nil {
 			t.Fatal(e)
 		}
-		raw = append(raw, b)
+		raw = append(raw, expectedUnknownExport(t, b))
 	}
 	server, _ := NewServer(s, "http://127.0.0.1:18191")
 	w := httptest.NewRecorder()

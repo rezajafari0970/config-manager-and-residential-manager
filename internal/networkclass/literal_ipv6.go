@@ -15,6 +15,17 @@ var IPv6 = Group{"ipv6", "IPv6 — آدرس مستقیم"}
 // LiteralIPv6 examines configured server addresses only. It performs no DNS,
 // ASN or connectivity request, and never infers IPv6 from a name or SNI.
 func LiteralIPv6(raw []byte) bool {
+	return literalIPv6(raw, nil, false)
+}
+
+// ConfiguredEndpoints extracts the transport hosts and the existing literal
+// IPv6 membership together, so JSON/envelopes need only one transport decode.
+func ConfiguredEndpoints(raw []byte) ([]string, bool) {
+	hosts, _ := Endpoints(raw)
+	return hosts, literalIPv6(raw, hosts, true)
+}
+
+func literalIPv6(raw []byte, hosts []string, extracted bool) bool {
 	if len(raw) > 4<<20 || protocolpolicy.Disabled("", raw) {
 		return false
 	}
@@ -46,17 +57,18 @@ func LiteralIPv6(raw []byte) bool {
 		}
 	}
 	// JSON/json:// and remaining supported envelopes use the existing endpoint
-	// drivers. Multiple proxy destinations must all have literal IPv6 addresses.
-	hosts, err := Endpoints(raw)
-	if err != nil || len(hosts) == 0 {
-		return false
+	// drivers. A mixed profile belongs to IPv6 when at least one configured
+	// proxy endpoint is a literal IPv6 address; IPv4-only destinations do not
+	// hide its IPv6 membership. Chained/unsupported profiles still fail closed.
+	if !extracted {
+		hosts, _ = Endpoints(raw)
 	}
 	for _, host := range hosts {
-		if !literal6(host) {
-			return false
+		if literal6(host) {
+			return true
 		}
 	}
-	return true
+	return false
 }
 
 func literal6(host string) bool {

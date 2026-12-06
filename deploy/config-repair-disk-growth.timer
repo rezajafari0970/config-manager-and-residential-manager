@@ -1,0 +1,12 @@
+[Unit]
+Description=Periodic project disk growth audit
+
+[Timer]
+OnBootSec=15min
+OnUnitActiveSec=24h
+RandomizedDelaySec=15min
+Persistent=false
+Unit=config-repair-disk-growth.service
+
+[Install]
+WantedBy=timers.target

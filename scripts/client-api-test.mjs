@@ -25,4 +25,11 @@ assert.equal(cleared,4);
 globalThis.fetch=async(_,request)=>{assert.equal('timeoutMs' in request,false);return {ok:true,json:async()=>true}};
 for(const [timeoutMs,want] of [[120000,120000],[999999,120000],[0,1000],[NaN,20000]]){await api('/api/rescan',{timeoutMs});assert.equal(delay,want)}
 assert.equal(cleared,8);
+for(const status of [401,403,503]){
+ globalThis.fetch=async()=>new Response('<html>proxy response</html>',{status});
+ await assert.rejects(api('/api/test'),error=>error.status===status);
+}
+globalThis.fetch=async()=>new Response('invalid JSON');
+await assert.rejects(api('/api/test'),/پاسخ سرور دریافت نشد/);
+
 console.log('client API: bounded timeout, recovery, CSRF, immutable options and server errors passed');

@@ -3,6 +3,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 bash -n install.sh
 python3 scripts/installer-download-test.py
+python3 scripts/installer-database-test.py
 test -z "$(gofmt -l cmd internal)"
 go mod verify
 go vet ./...
@@ -15,13 +16,17 @@ go build -trimpath -buildvcs=false -o bin/config-probe-worker ./cmd/config-probe
 python3 scripts/client-compat-test.py
 python3 scripts/live-probe-test.py
 python3 scripts/payload-quality-test.py
-python3 scripts/side-checks-test.py
+python3 scripts/minimal-health-test.py
+python3 scripts/datacenter-ipv6-witness-test.py
+python3 scripts/probe-one-slots-test.py
+python3 scripts/egress-coverage-test.py
 
 node scripts/source-status-test.mjs
 
 node scripts/client-api-test.mjs
 
 node scripts/client-poll-test.mjs
+node scripts/datacenter-visibility-test.mjs
 go build -trimpath -buildvcs=false -o bin/config-egress-worker ./cmd/config-egress-worker
 python3 scripts/egress-test.py
 python3 scripts/egress-delivery-test.py
@@ -41,5 +46,8 @@ python3 scripts/egress-network-test.py
 node scripts/auto-policy-test.mjs
 
 node scripts/egress-rescan-test.mjs
+node scripts/egress-stats-test.mjs
+python3 scripts/test-egress-admission-recovery.py
 
 python3 scripts/artifact-archive-test.py
+python3 scripts/disk-growth-audit-test.py

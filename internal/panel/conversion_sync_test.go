@@ -130,3 +130,32 @@ func TestSourceIdentityRecheckPreservesAliasRanking(t *testing.T) {
 		}
 	}
 }
+
+// Regression: updating a large source must reconcile every exact raw identity
+// without using a stale indexed projection or reclassifying removed members.
+func TestConversionDeltaLargeSourcePreservesAllJobs(t *testing.T) {
+	s := testStore(t)
+	ctx := context.Background()
+	src, _ := s.Save(ctx, "", 0, testSource())
+	const total = 186
+	raws := make([]string, 0, total)
+	for i := 10000; i < 10000+total; i++ {
+		raws = append(raws, sourceURI(i))
+	}
+	commitProbeInputs(t, s, src, raws...)
+	var inputs, jobs int
+	if e := s.db.QueryRow("SELECT count(*) FROM conversion_inputs").Scan(&inputs); e != nil {
+		t.Fatal(e)
+	}
+	if e := s.db.QueryRow("SELECT count(*) FROM conversion_jobs WHERE hash IN (SELECT hash FROM conversion_work_inputs)").Scan(&jobs); e != nil {
+		t.Fatal(e)
+	}
+	if inputs != total || jobs != total {
+		t.Fatalf("large source dropped work: inputs=%d jobs=%d", inputs, jobs)
+	}
+	// Ingestion preserves exact identity when a source is refreshed.
+	commitProbeInputs(t, s, src, raws...)
+	if e := s.db.QueryRow("SELECT count(*) FROM conversion_jobs WHERE hash IN (SELECT hash FROM conversion_work_inputs)").Scan(&jobs); e != nil || jobs != total {
+		t.Fatal("repeat ingestion lost deduped work", jobs, e)
+	}
+}

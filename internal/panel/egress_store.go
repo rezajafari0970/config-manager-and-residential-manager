@@ -1,7 +1,6 @@
 package panel
 
 import (
-	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -17,12 +16,56 @@ import (
 // due Residential work. This uses the claim's exact scope and due predicates
 // without issuing a lease or performing a writer transaction.
 func (s *Store) egressReady(ctx context.Context) (bool, error) {
+	defer slowQueueOperation("egress_ready", time.Now(), &queuePerfReady)
 	var ready bool
-	err := s.workerReader().QueryRowContext(ctx, egressClaimCandidates+`SELECT
-    (SELECT enabled FROM egress_settings WHERE id=1)!=0 AND
-    EXISTS(SELECT 1 FROM claim_scope c CROSS JOIN egress_jobs ON egress_jobs.hash=c.hash WHERE `+egressClaimDue+`
-    AND EXISTS(SELECT 1 FROM egress_work w WHERE w.hash=c.hash))`, sql.Named("claim_now", egress.Now())).Scan(&ready)
+	stmt, err := s.egressQueries.get(ctx, s.workerReader(), egressReadySQL)
+	if err != nil {
+		return false, err
+	}
+	err = stmt.QueryRowContext(ctx, sql.Named("claim_now", egress.Now())).Scan(&ready)
 	return ready, err
+}
+
+// Readiness is only an admission hint. A two-second cache coalesces bursts
+// from parallel workers while the authoritative claim rechecks every
+// eligibility, exclusion, lease and urgency condition inside the transaction.
+func (s *Store) egressReadyCached(ctx context.Context) (bool, error) {
+	for {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+		s.egressReadyMu.Lock()
+		now := time.Now().UnixMilli()
+		if s.egressReadyAt > 0 && now >= s.egressReadyAt && now-s.egressReadyAt < 2000 {
+			value := s.egressReadyValue
+			s.egressReadyMu.Unlock()
+			return value, nil
+		}
+		if pending := s.egressReadyRefresh; pending != nil {
+			s.egressReadyMu.Unlock()
+			// Never hold the cache mutex across a database query or while waiting.
+			// Each waiter can abandon the shared refresh without blocking other workers.
+			select {
+			case <-pending:
+				continue
+			case <-ctx.Done():
+				return false, ctx.Err()
+			}
+		}
+		pending := make(chan struct{})
+		s.egressReadyRefresh = pending
+		s.egressReadyMu.Unlock()
+		value, err := s.egressReady(ctx)
+		s.egressReadyMu.Lock()
+		if err == nil {
+			s.egressReadyAt = time.Now().UnixMilli()
+			s.egressReadyValue = value
+		}
+		s.egressReadyRefresh = nil
+		close(pending)
+		s.egressReadyMu.Unlock()
+		return value, err
+	}
 }
 
 func (s *Store) ClaimEgress(ctx context.Context) (*egress.Job, error) {
@@ -31,14 +74,28 @@ func (s *Store) ClaimEgress(ctx context.Context) (*egress.Job, error) {
 
 // Enumerate the small current/retained identity set before looking up jobs.
 // Starting with the due-job index instead scans the entire historical archive on
-// every idle worker poll. The authoritative views still apply all exclusions,
-// Iran guards and completed-result rules to each candidate; this is not a cache.
-const egressClaimCandidates = `WITH claim_scope(hash) AS MATERIALIZED (
+// every idle worker poll. DISTINCT yields each candidate once as it is found,
+// so a readiness check can stop before collecting the remaining branches.
+// Ranked claims order all eligible hashes explicitly, including ties.
+const egressClaimCandidates = `WITH claim_scope(hash) AS NOT MATERIALIZED (
+ SELECT DISTINCT hash FROM (
  SELECT u.hash FROM egress_first_arrivals a CROSS JOIN egress_unique u ON u.identity=a.identity
  WHERE a.received_at>:claim_now-` + egressArrivalWindow + `
- UNION SELECT hash FROM egress_jobs WHERE ever_accepted=1
- UNION SELECT u.hash FROM egress_iran_guard g JOIN egress_unique u ON u.identity=g.identity WHERE g.state='QUARANTINED'
-), dispatch(streak) AS MATERIALIZED (SELECT ` + egressDispatchStreak + `) `
+ -- A network-held retained identity can only be claimable for its first
+ -- measurement, quarantine (below), or a hosting confirmation. Keep every
+ -- confirmation here; the work view checks its limits at the current clock.
+ UNION ALL SELECT j.hash FROM egress_jobs j WHERE j.ever_accepted=1 AND (
+ NOT EXISTS(SELECT 1 FROM egress_unique u JOIN egress_network_results n ON n.identity=u.identity WHERE u.hash=j.hash AND n.held=1)
+ OR EXISTS(SELECT 1 FROM egress_hosting_confirmations f WHERE f.hash=j.hash)
+ OR (j.first_completed=0 AND j.tested=0))
+ UNION ALL SELECT u.hash FROM egress_iran_guard g JOIN egress_unique u ON u.identity=g.identity WHERE g.state='QUARANTINED'
+ )), dispatch(streak) AS MATERIALIZED (SELECT ` + egressDispatchStreak + `) `
+
+// A normal renewal replaces the empty token with a 43-byte encoded randomToken
+// and a six-byte SQLite millisecond timestamp. Both fields follow the report
+// in the table. Reserve their combined width when settling retained receipts
+// so the next claim can reuse the existing SQLite overflow pages.
+const egressIdleLeaseReserve = "zeroblob(49)"
 
 const egressLiveProof = `ever_accepted=1 AND tested>0 AND valid_until>:claim_now`
 const egressUrgentExpiry = egressLiveProof + ` AND valid_until<=:claim_now+120000`
@@ -85,9 +142,11 @@ func egressClaimPriority(lane string, turn uint64) string {
  WHEN tested=0 THEN 7 WHEN ever_accepted=1 THEN 8 ELSE 9 END`
 }
 
-// Keep the materialized scope on the outer side of a join to the physical
+// Keep the candidate scope on the outer side of a join to the physical
 // jobs table. A join directly to egress_work can flatten the view and scan
 // the due index across every unpaused historical job before checking scope.
+// Correlate work eligibility to the physical job so SQLite can check cheap
+// lease and schedule predicates first. The outer row already proves scope.
 func egressRankedClaim(lane string, turn uint64) string {
 	// On a discovery opportunity, only an individually threatened proof may
 	// borrow the slot. An unrelated safety or maintenance job cannot use it.
@@ -109,7 +168,7 @@ func egressRankedClaim(lane string, turn uint64) string {
  AND EXISTS(SELECT 1 FROM egress_residential_history h WHERE h.hash=c.hash)
  AND ` + egressRenewableNetwork + ` THEN 1 ELSE 0 END AS urgent
  FROM claim_scope c CROSS JOIN egress_jobs ON egress_jobs.hash=c.hash WHERE ` + egressClaimDue + `
- AND EXISTS(SELECT 1 FROM egress_work w WHERE w.hash=c.hash))
+ AND EXISTS(SELECT 1 FROM egress_work w WHERE w.hash=egress_jobs.hash))
  SELECT hash FROM due CROSS JOIN dispatch ORDER BY CASE WHEN streak<=-3 THEN queued_at IS NULL
  WHEN streak=-2 THEN ` + discoveryOrDeadline + `
  WHEN streak>=2 THEN queued_at IS NOT NULL ELSE ` + preference + ` END,
@@ -123,31 +182,44 @@ func egressRankedClaim(lane string, turn uint64) string {
 // A worker's lane is a preference. Either lane can use idle capacity, and the
 // durable grant streak protects both queues when only one worker obtains a permit.
 func (s *Store) ClaimEgressLane(ctx context.Context, lane string) (*egress.Job, error) {
+	defer slowQueueOperation("egress_claim", time.Now(), &queuePerfEgress)
 	if lane != "" && lane != "initial" && lane != "followup" {
 		return nil, ErrInvalid
 	}
-	release, err := s.admitClaim(ctx)
+	// Lanes share the committed dispatch streak. Wait for the previous
+	// Residential grant before choosing a candidate on the WAL reader, or
+	// a simultaneous rank can choose the same job and report a false empty.
+	// Ordinary claims and other panel operations use independent admission.
+	releaseRank, err := s.egressRanks.acquire(ctx, false)
 	if err != nil {
 		return nil, err
 	}
-	defer release()
-	// Rank on a committed WAL snapshot, outside the writer transaction. This
-	// is only a hint: claimability, scope, capacity and deadline are checked
-	// again under the writer lock before granting any lease.
+	defer releaseRank()
 	now := egress.Now()
 	var cleanup bool
 	var candidate string
 	var streak int
-	ranked := egressRankedClaim(lane, s.renewalTurn.Load()+1)
-	e := s.workerReader().QueryRowContext(ctx, egressClaimCandidates+`SELECT streak,
- EXISTS(SELECT 1 FROM egress_jobs WHERE token!='' AND NOT EXISTS(SELECT 1 FROM egress_inventory i WHERE i.hash=egress_jobs.hash))
- OR EXISTS(SELECT 1 FROM egress_run_members WHERE run=(SELECT max(id) FROM egress_runs) AND status='pending' AND NOT EXISTS(SELECT 1 FROM egress_inventory i WHERE i.hash=egress_run_members.hash)),
- CASE WHEN (SELECT enabled FROM egress_settings WHERE id=1)!=0 AND (SELECT count(*) FROM egress_jobs WHERE token!='' AND lease_until>:claim_now)<:worker_limit
- THEN coalesce((`+ranked+`),'') ELSE '' END FROM dispatch`, sql.Named("claim_now", now), sql.Named("worker_limit", egress.MaxWorkers)).Scan(&streak, &cleanup, &candidate)
+	rankStarted := time.Now()
+	turn := s.renewalTurn.Load() + 1
+	stmt, e := s.egressQueries.get(ctx, s.workerReader(), egressRankSQL(lane, turn))
+	if e != nil {
+		return nil, e
+	}
+	e = stmt.QueryRowContext(ctx, sql.Named("claim_now", now), sql.Named("worker_limit", egress.MaxWorkers)).Scan(&streak, &cleanup, &candidate)
+	slowQueueOperation("egress_rank", rankStarted, &queuePerfEgressRank)
 	if e != nil || !cleanup && candidate == "" {
 		return nil, e
 	}
+	admissionStarted := time.Now()
+	release, err := s.admitClaim(ctx)
+	slowQueueOperation("egress_admission", admissionStarted, &queuePerfEgressAdmission)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+	writerStarted := time.Now()
 	tx, e := s.admittedTransaction(ctx, false)
+	slowQueueOperation("egress_writer_wait", writerStarted, &queuePerfEgressWriter)
 	if e != nil {
 		return nil, e
 	}
@@ -214,7 +286,7 @@ func (s *Store) ClaimEgressLane(ctx context.Context, lane string) (*egress.Job, 
 			return nil, e
 		}
 	}
-	if _, e = tx.ExecContext(ctx, "UPDATE egress_jobs SET token=?,lease_until=?,claimed_at=?,attempts=attempts+1,retry_streak=? WHERE hash=?", j.Token, now+120000, now, retryStreak, j.Hash); e != nil {
+	if _, e = tx.ExecContext(ctx, "UPDATE egress_jobs SET token=?,lease_until=?,claimed_at=?,attempts=attempts+1,retry_streak=?,claim_reserve=X'' WHERE hash=?", j.Token, now+120000, now, retryStreak, j.Hash); e != nil {
 		return nil, e
 	}
 	if _, e = tx.ExecContext(ctx, "UPDATE egress_network_review SET attempts=attempts+1 WHERE attempts<2 AND identity=(SELECT identity FROM egress_unique WHERE hash=?)", j.Hash); e != nil {
@@ -230,6 +302,7 @@ func (s *Store) ClaimEgressLane(ctx context.Context, lane string) (*egress.Job, 
 		s.renewalTurn.Add(1)
 	}
 	release()
+	releaseRank()
 	if size > repair.MaxBytes {
 		j.Issue = "input_size_limit"
 		return j, nil
@@ -324,18 +397,27 @@ func (s *Store) CompleteEgress(ctx context.Context, c egress.Completion) error {
 		if protocolpolicy.Disabled("", plan.Variants[1].Config) {
 			return ErrInvalid
 		}
-		ref, e := s.vault.Put(ctx, bytes.NewReader(plan.Variants[1].Config))
+		ref, e := s.vault.PutBytes(ctx, plan.Variants[1].Config)
 		if e != nil {
 			return e
 		}
 		defer s.vault.Release(ref.Hash)
 		candidateHash, candidateSize = ref.Hash, ref.Size
 	}
-	tx, e := s.db.BeginTx(ctx, nil)
+	// The report is immutable after general health attribution. Encode it
+	// before reserving the shared writer; decisions are still reevaluated
+	// against the clock and all safety gates inside the transaction.
+	reportBytes, e := json.Marshal(r)
+	if e != nil {
+		return ErrInvalid
+	}
+	report := string(reportBytes)
+	writer, e := s.admittedTransaction(ctx, false)
 	if e != nil {
 		return e
 	}
-	defer tx.Rollback()
+	defer writer.Rollback()
+	tx := writer.Tx
 	if _, e = tx.ExecContext(ctx, "UPDATE egress_settings SET generation=generation+1 WHERE id=1"); e != nil {
 		return e
 	}
@@ -370,20 +452,16 @@ func (s *Store) CompleteEgress(ctx context.Context, c egress.Completion) error {
 	}
 	if !accepted && (firstCompleted == 0 || compatibility) {
 		if reason := unmeasuredFirstReason(r, d.Reason); reason != "" {
-			report, err := json.Marshal(r)
-			if err != nil {
-				return err
-			}
-			if _, err = tx.ExecContext(ctx, `UPDATE egress_jobs SET state=CASE WHEN first_completed=1 THEN 'UNKNOWN' ELSE 'PENDING' END,reason=?,report=?,token='',lease_until=0,
- retry_streak=retry_streak+1,next_run=? WHERE hash=?`, reason, string(report), now+initialRecoveryDelay(j.Hash, streak+1), j.Hash); err != nil {
+			if _, err := tx.ExecContext(ctx, `UPDATE egress_jobs SET state=CASE WHEN first_completed=1 THEN 'UNKNOWN' ELSE 'PENDING' END,reason=?,report=?,token='',lease_until=0,
+ retry_streak=retry_streak+1,next_run=? WHERE hash=?`, reason, report, now+initialRecoveryDelay(j.Hash, streak+1), j.Hash); err != nil {
 				return err
 			}
 			if reason == "input_unavailable" && alias != nil {
-				if err = replaceMissingFirst(ctx, tx, j.Hash, alias, now); err != nil {
+				if err := replaceMissingFirst(ctx, tx, j.Hash, alias, now); err != nil {
 					return err
 				}
 			}
-			return tx.Commit()
+			return writer.Commit()
 		}
 	}
 	lifecycle, e := lifecycleState(ctx, tx)
@@ -485,13 +563,13 @@ func (s *Store) CompleteEgress(ctx context.Context, c egress.Completion) error {
 	if proofUntil > now {
 		// Retry before expiration when possible without a tight claim loop.
 		delay := min(egressRetryDelay(j.Hash, "UNKNOWN", "unknown", true, streak+1, interval, false), max(int64(5000), (proofUntil-now)/2))
-		if _, err = tx.ExecContext(ctx, "UPDATE egress_jobs SET token='',lease_until=0,next_run=?,retry_streak=retry_streak+1 WHERE hash=?", now+delay, j.Hash); err != nil {
+		if _, err = tx.ExecContext(ctx, "UPDATE egress_jobs SET token='',lease_until=0,next_run=?,retry_streak=retry_streak+1,claim_reserve="+egressIdleLeaseReserve+" WHERE hash=?", now+delay, j.Hash); err != nil {
 			return err
 		}
-		return tx.Commit()
+		return writer.Commit()
 	}
 	if guard.Blocked {
-		return tx.Commit()
+		return writer.Commit()
 	}
 	if retired {
 		if e = s.revokeEgress(ctx, tx, j.Hash, reason, now); e != nil {
@@ -500,14 +578,13 @@ func (s *Store) CompleteEgress(ctx context.Context, c egress.Completion) error {
 		if _, e = tx.ExecContext(ctx, "UPDATE egress_metrics SET unhealthy_deleted=unhealthy_deleted+1 WHERE id=1"); e != nil {
 			return e
 		}
-		return tx.Commit()
+		return writer.Commit()
 	}
 	hb, _ := json.Marshal(map[string]any{"scope": "ads_application_exchange", "status": health, "general_status": r.GeneralHealth, "general_payload": r.Health, "delivery": d.Delivery})
 	if _, e = tx.ExecContext(ctx, `INSERT INTO egress_health VALUES(?,?,?,?,?) ON CONFLICT(hash) DO UPDATE SET status=excluded.status,checked_at=excluded.checked_at,valid_until=excluded.valid_until,report=excluded.report`, j.Hash, health, now, healthUntil, string(hb)); e != nil {
 		return e
 	}
 	decision, _ := json.Marshal(d)
-	report, _ := json.Marshal(r)
 	// Keep proof-bearing material for an accepted member during uncertainty; every
 	// output uses current eligibility, so retained data is never a stale fallback.
 	if candidateHash == "" && accepted {
@@ -554,7 +631,8 @@ func (s *Store) CompleteEgress(ctx context.Context, c egress.Completion) error {
 	if confirmNetwork {
 		delay = min(delay, int64(60000))
 	}
-	_, e = tx.ExecContext(ctx, `UPDATE egress_jobs SET state=?,reason=?,ever_accepted=?,tested=?,valid_until=?,candidate_hash=?,candidate_size=?,format=?,decision=?,report=?,token='',lease_until=0,next_run=?,failures=?,last_failure=?,retry_streak=?,first_completed=1 WHERE hash=?`, state, d.Reason, accepted, now, d.Until, candidateHash, candidateSize, plan.Format, string(decision), string(report), now+delay, failures, last, streak, j.Hash)
+	_, e = tx.ExecContext(ctx, `UPDATE egress_jobs SET state=?,reason=?,ever_accepted=?,tested=?,valid_until=?,candidate_hash=?,candidate_size=?,format=?,decision=?,report=?,token='',lease_until=0,next_run=?,failures=?,last_failure=?,retry_streak=?,first_completed=1,deep_completed=CASE WHEN ? THEN 1 ELSE deep_completed END,
+ claim_reserve=CASE WHEN ? THEN `+egressIdleLeaseReserve+` ELSE X'' END WHERE hash=?`, state, d.Reason, accepted, now, d.Until, candidateHash, candidateSize, plan.Format, string(decision), report, now+delay, failures, last, streak, j.Deep, accepted, j.Hash)
 	if e != nil {
 		return e
 	}
@@ -568,12 +646,7 @@ func (s *Store) CompleteEgress(ctx context.Context, c egress.Completion) error {
 			return e
 		}
 	}
-	if j.Deep {
-		if _, e = tx.ExecContext(ctx, "UPDATE egress_jobs SET deep_completed=1 WHERE hash=?", j.Hash); e != nil {
-			return e
-		}
-	}
-	return tx.Commit()
+	return writer.Commit()
 }
 func (s *Store) revokeEgress(ctx context.Context, tx *sql.Tx, hash, reason string, now int64) error {
 	for _, q := range []string{
@@ -655,40 +728,54 @@ func (s *Store) manageEgress(ctx context.Context, tx *sql.Tx, action string, all
 	}
 	return nil
 }
-func (s *Store) expireEgress(ctx context.Context, tx *sql.Tx, now int64) error {
+
+// SQLite can update a record of identical length without rewriting its untouched
+// overflow pages. The two state names and these two 20-byte reasons have equal
+// serialized widths, so quarantining a cohort does not rewrite every large
+// proof. Older verdict reasons retain their original expiration behavior.
+const expiredAdsReason = "ads_evidence_expired"
+
+const expireEgressProofs = `UPDATE egress_jobs SET state='QUARANTINED',
+ reason=CASE WHEN reason='verified_ads_profile' THEN '` + expiredAdsReason + `' ELSE 'evidence_expired' END
+ WHERE ever_accepted=1 AND state='RESIDENTIAL' AND valid_until<=?`
+
+func (s *Store) expireEgress(ctx context.Context, tx *sql.Tx, now int64) (int64, error) {
 	if _, err := tx.ExecContext(ctx, "DELETE FROM egress_first_arrivals WHERE received_at<=?-"+egressArrivalWindow, now); err != nil {
-		return err
+		return 0, err
 	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM egress_first_backlog AS b WHERE NOT EXISTS(SELECT 1 FROM egress_unique u
  JOIN egress_first_arrivals a ON a.identity=u.identity AND a.source_id=b.source_id WHERE u.hash=b.hash)`); err != nil {
-		return err
+		return 0, err
 	}
 	if _, err := tx.ExecContext(ctx, "DELETE FROM egress_hosting_confirmations WHERE expires<=?", now); err != nil {
-		return err
+		return 0, err
 	}
 	// Fence an expired final compatibility grant even if ordinary membership
 	// still keeps this representative in inventory.
 	if _, err := tx.ExecContext(ctx, `UPDATE egress_jobs SET token='',lease_until=0,revision=revision+1
  WHERE token!='' AND lease_until<=? AND attempts>=3 AND hash IN (SELECT hash FROM egress_compatibility_queue)`, now); err != nil {
-		return err
+		return 0, err
 	}
 	// Park an interrupted final review without granting another automatic lease.
 	if _, err := tx.ExecContext(ctx, `UPDATE egress_jobs SET token='',lease_until=0,revision=revision+1,
  next_run=max(next_run,?+(SELECT health_minutes*60000 FROM egress_lifecycle WHERE id=1)) WHERE token!='' AND lease_until<=? AND EXISTS(SELECT 1 FROM egress_unique u JOIN egress_network_review v ON v.identity=u.identity WHERE u.hash=egress_jobs.hash AND v.attempts=2)`, now, now); err != nil {
-		return err
+		return 0, err
 	}
-	if _, e := tx.ExecContext(ctx, "UPDATE egress_jobs SET state='QUARANTINED',reason='evidence_expired' WHERE ever_accepted=1 AND state='RESIDENTIAL' AND valid_until<=?", now); e != nil {
-		return e
+	if _, e := tx.ExecContext(ctx, expireEgressProofs, now); e != nil {
+		return 0, e
 	}
 	// Durable investigation inputs are not ordinary output artifacts. Unknown,
 	// unsupported and previously accepted inputs survive ordinary retention.
 
 	if _, e := tx.ExecContext(ctx, "DELETE FROM egress_countries WHERE last_seen<=? OR hash IN(SELECT hash FROM egress_jobs WHERE state='DELETED')", now-egress.CountryWindow); e != nil {
-		return e
+		return 0, e
 	}
 	if _, e := tx.ExecContext(ctx, "DELETE FROM egress_geo_results WHERE hash IN(SELECT hash FROM egress_jobs WHERE state='DELETED')"); e != nil {
-		return e
+		return 0, e
 	}
-	_, e := tx.ExecContext(ctx, "DELETE FROM egress_events WHERE at<?", now-int64(24*time.Hour/time.Millisecond))
-	return e
+	events, e := tx.ExecContext(ctx, "DELETE FROM egress_events WHERE at<?", now-int64(24*time.Hour/time.Millisecond))
+	if e != nil {
+		return 0, e
+	}
+	return events.RowsAffected()
 }

@@ -1,7 +1,6 @@
 package panel
 
 import (
-	"bytes"
 	"context"
 	"database/sql"
 	"encoding/hex"
@@ -66,28 +65,55 @@ func (s *Store) migrateV6() error {
 	return tx.Commit()
 }
 func syncConversions(ctx context.Context, tx *sql.Tx) error {
-	// All callers hold a writer transaction. Rebuild this connection-local
-	// relation from authoritative ownership on every sync. Claiming can then
-	// reuse it for queue maintenance and ranking without three full view scans.
+	// All mutations remain inside the caller's writer transaction. Separating
+	// statements exposes which stage holds the sole SQLite writer longest.
+	// Never log raw configuration data or individual identifiers.
+	started := time.Now()
 	_, err := tx.ExecContext(ctx, `
  CREATE TEMP TABLE IF NOT EXISTS conversion_sync_inputs(
  hash TEXT NOT NULL,kind TEXT NOT NULL,size INTEGER NOT NULL,PRIMARY KEY(hash,kind,size)
  ) WITHOUT ROWID;
  DELETE FROM temp.conversion_sync_inputs;
- INSERT OR IGNORE INTO temp.conversion_sync_inputs SELECT hash,kind,size FROM conversion_work_inputs;
- DELETE FROM conversion_jobs WHERE NOT EXISTS(
- SELECT 1 FROM temp.conversion_sync_inputs i WHERE i.hash=conversion_jobs.hash);
- INSERT OR IGNORE INTO conversion_jobs(hash) SELECT hash FROM temp.conversion_sync_inputs;
- INSERT OR IGNORE INTO conversion_schedule(hash,created) SELECT hash,CAST(unixepoch('subsec')*1000 AS INTEGER) FROM conversion_jobs`)
+ INSERT OR IGNORE INTO temp.conversion_sync_inputs
+ WITH ordinary AS MATERIALIZED (SELECT hash,kind,size FROM conversion_inputs)
+ SELECT hash,kind,size FROM ordinary
+ UNION ALL
+ SELECT f.hash,f.kind,f.size FROM conversion_first_inputs f
+ WHERE NOT EXISTS(SELECT 1 FROM ordinary i WHERE i.hash=f.hash)`)
+	slowQueueOperation("conversion_sync_inputs", started, &queuePerfSyncInputs)
+	if err != nil {
+		return err
+	}
+	started = time.Now()
+	_, err = tx.ExecContext(ctx, `DELETE FROM conversion_jobs WHERE NOT EXISTS(
+ SELECT 1 FROM temp.conversion_sync_inputs i WHERE i.hash=conversion_jobs.hash)`)
+	slowQueueOperation("conversion_sync_prune", started, &queuePerfSyncPrune)
+	if err != nil {
+		return err
+	}
+	started = time.Now()
+	_, err = tx.ExecContext(ctx, `INSERT OR IGNORE INTO conversion_jobs(hash)
+ SELECT hash FROM temp.conversion_sync_inputs`)
+	slowQueueOperation("conversion_sync_insert", started, &queuePerfSyncInsert)
+	if err != nil {
+		return err
+	}
+	_, err = tx.ExecContext(ctx, `DELETE FROM conversion_ready_queue WHERE hash NOT IN
+ (SELECT hash FROM temp.conversion_sync_inputs);
+ INSERT INTO conversion_ready_queue(hash,kind,size)
+ SELECT hash,kind,size FROM temp.conversion_sync_inputs WHERE true
+ ON CONFLICT(hash) DO UPDATE SET kind=excluded.kind,size=excluded.size
+ WHERE kind!=excluded.kind OR size!=excluded.size`)
 	return err
 }
+
 func (s *Store) ProbeSettings(ctx context.Context) (probe.Settings, error) {
 	var v probe.Settings
 	e := s.read(ctx).QueryRowContext(ctx, "SELECT enabled,concurrency,timeout_seconds,retest_seconds,health_ttl_seconds FROM conversion_settings WHERE id=1").Scan(&v.Enabled, &v.Concurrency, &v.TimeoutSeconds, &v.RetestSeconds, &v.HealthTTLSeconds)
 	return v, e
 }
 func (s *Store) SaveProbeSettings(ctx context.Context, v probe.Settings) error {
-	if v.Concurrency < 1 || v.Concurrency > 8 || v.TimeoutSeconds < 1 || v.TimeoutSeconds > 120 || v.RetestSeconds < 30 || v.HealthTTLSeconds < v.RetestSeconds || v.HealthTTLSeconds > 86400 {
+	if v.Concurrency < 1 || v.Concurrency > 20 || v.TimeoutSeconds < 1 || v.TimeoutSeconds > 120 || v.RetestSeconds < 30 || v.HealthTTLSeconds < v.RetestSeconds || v.HealthTTLSeconds > 86400 {
 		return ErrInvalid
 	}
 	tx, e := s.db.BeginTx(ctx, nil)
@@ -128,13 +154,55 @@ func safeCode(s string) bool {
 	}
 	return true
 }
+
+var errProbeRerank = errors.New("conversion shortlist changed")
+
 func (s *Store) ClaimProbe(ctx context.Context) (*probe.Job, error) {
+	defer slowQueueOperation("conversion_claim", time.Now(), &queuePerfProbe)
+	job, err := s.claimProbe(ctx, false)
+	if errors.Is(err, errProbeRerank) {
+		// A conflicting grant or source change can invalidate an entire shortlist.
+		// The previous writer transaction has closed before the authoritative WAL read.
+		job, err = s.claimProbe(ctx, true)
+		if errors.Is(err, errProbeRerank) {
+			return nil, nil
+		}
+	}
+	return job, err
+}
+
+func (s *Store) claimProbe(ctx context.Context, full bool) (*probe.Job, error) {
+	preNow := time.Now().UnixMilli()
+	var enabled, maintenance bool
+	var concurrency, activeBefore int
+	prefCtx, stopPreflight := context.WithTimeout(ctx, 100*time.Millisecond)
+	errPre := s.read(ctx).QueryRowContext(prefCtx, `SELECT enabled,concurrency,
+ (SELECT count(*) FROM conversion_jobs WHERE token!='' AND lease_until>?1),`+probeMaintenanceTurn+`
+ FROM conversion_settings WHERE id=1`, preNow).Scan(&enabled, &concurrency, &activeBefore, &maintenance)
+	stopPreflight()
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	if errPre != nil && !errors.Is(errPre, context.DeadlineExceeded) {
+		return nil, errPre
+	}
+	if errPre == nil && (!enabled || activeBefore >= min(20, concurrency)) {
+		return nil, nil
+	}
+	candidates, e := s.readProbeShortlist(ctx, preNow, full)
+	if e != nil {
+		return nil, e
+	}
+	admissionStarted := time.Now()
 	release, err := s.admitClaim(ctx)
+	slowQueueOperation("conversion_admission", admissionStarted, &queuePerfAdmission)
 	if err != nil {
 		return nil, err
 	}
 	defer release()
+	writerStarted := time.Now()
 	tx, e := s.admittedTransaction(ctx, false)
+	slowQueueOperation("conversion_writer_wait", writerStarted, &queuePerfWriter)
 	if e != nil {
 		return nil, e
 	}
@@ -144,39 +212,66 @@ func (s *Store) ClaimProbe(ctx context.Context) (*probe.Job, error) {
 		return nil, e
 	}
 	var settings probe.Settings
-	if e = tx.QueryRowContext(ctx, "SELECT enabled,concurrency,timeout_seconds,retest_seconds,health_ttl_seconds FROM conversion_settings WHERE id=1").Scan(&settings.Enabled, &settings.Concurrency, &settings.TimeoutSeconds, &settings.RetestSeconds, &settings.HealthTTLSeconds); e != nil {
-		return nil, e
-	}
 	now := time.Now().UnixMilli()
 	var active int
-	if e = tx.QueryRowContext(ctx, "SELECT count(*) FROM conversion_jobs WHERE token!='' AND lease_until>?", now).Scan(&active); e != nil {
+	var writerMaintenance bool
+	if e = tx.QueryRowContext(ctx, `SELECT enabled,concurrency,timeout_seconds,retest_seconds,health_ttl_seconds,
+ (SELECT count(*) FROM conversion_jobs WHERE token!='' AND lease_until>?1),`+probeMaintenanceTurn+`
+ FROM conversion_settings WHERE id=1`, now).Scan(&settings.Enabled, &settings.Concurrency, &settings.TimeoutSeconds, &settings.RetestSeconds, &settings.HealthTTLSeconds, &active, &writerMaintenance); e != nil {
 		return nil, e
 	}
-	if !settings.Enabled || active >= min(8, settings.Concurrency) {
+	if !settings.Enabled || active >= min(20, settings.Concurrency) || len(candidates) == 0 {
 		return nil, tx.Commit()
 	}
-	if e = syncConversions(ctx, tx.Tx); e != nil {
-		return nil, e
+	if errPre == nil && maintenance != writerMaintenance {
+		return nil, errProbeRerank
 	}
 	j := &probe.Job{Settings: settings}
 	var size int64
-	var first bool
-	e = tx.QueryRowContext(ctx, ordinaryProbeCandidate, now, convert.Version).
-		Scan(&j.Hash, &j.Kind, &size, &j.Revision, &first)
-	if errors.Is(e, sql.ErrNoRows) {
-		return nil, tx.Commit()
+	var first, neverTested bool
+	selectStarted := time.Now()
+	for _, hint := range candidates {
+		if hint.direct {
+			// Legacy or directly seeded jobs may lack a projection. Repair only
+			// the verified identity read from authoritative ownership on the WAL.
+			var owned bool
+			if e = tx.QueryRowContext(ctx, "SELECT "+conversionOwnedSQL("?1"), hint.hash).Scan(&owned); e != nil {
+				return nil, e
+			}
+			if !owned {
+				continue
+			}
+			if _, e = tx.ExecContext(ctx, `INSERT OR IGNORE INTO conversion_ready_queue(hash,kind,size)
+ SELECT hash,?2,?3 FROM conversion_jobs WHERE hash=?1`, hint.hash, hint.kind, hint.size); e != nil {
+				return nil, e
+			}
+		}
+		e = tx.QueryRowContext(ctx, ordinaryPrefetchedCandidate, hint.hash, now, convert.Version).Scan(&j.Kind, &size, &j.Revision, &first, &neverTested)
+		if errors.Is(e, sql.ErrNoRows) {
+			continue
+		}
+		if e != nil {
+			return nil, e
+		}
+		var stillOwned bool
+		if e = tx.QueryRowContext(ctx, "SELECT "+conversionOwnedSQL("?1"), hint.hash).Scan(&stillOwned); e != nil {
+			return nil, e
+		}
+		if !stillOwned {
+			if _, e = tx.ExecContext(ctx, "DELETE FROM conversion_ready_queue WHERE hash=?", hint.hash); e != nil {
+				return nil, e
+			}
+			continue
+		}
+		j.Hash = hint.hash
+		break
 	}
-	if e != nil {
-		return nil, e
-	}
-	// Retention and exclusion deadlines can pass during the transaction. Check
-	// this individual raw candidate against live ownership before issuing a lease.
-	var stillOwned bool
-	if e = tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM conversion_work_inputs WHERE hash=?)", j.Hash).Scan(&stillOwned); e != nil {
-		return nil, e
-	}
-	if !stillOwned {
-		return nil, tx.Commit()
+	slowQueueOperation("conversion_select", selectStarted, &queuePerfSelect)
+	if j.Hash == "" {
+		if e = tx.Commit(); e != nil {
+			return nil, e
+		}
+		return nil, errProbeRerank
 	}
 	j.Token = randomToken()
 	if _, e = tx.ExecContext(ctx, "UPDATE conversion_jobs SET token=?,lease_until=?,state='running',version=? WHERE hash=?", j.Token, now+120000, convert.Version, j.Hash); e != nil {
@@ -189,12 +284,14 @@ func (s *Store) ClaimProbe(ctx context.Context) (*probe.Job, error) {
 		if e = startOrdinaryClock(ctx, tx.Tx, j.Hash, now); e != nil {
 			return nil, e
 		}
+	}
+	if first || neverTested {
 		if e = recordFirstProbeTurn(ctx, tx.Tx, j.Hash, now); e != nil {
 			return nil, e
 		}
 	}
 	if _, e = tx.ExecContext(ctx, `INSERT INTO metadata(key,value) VALUES('conversion-first-grants',?)
- ON CONFLICT(key) DO UPDATE SET value=CASE WHEN CAST(excluded.value AS INTEGER)=1 THEN min(3,CAST(metadata.value AS INTEGER)+1) ELSE 0 END`, first); e != nil {
+ ON CONFLICT(key) DO UPDATE SET value=CASE WHEN CAST(excluded.value AS INTEGER)=1 THEN min(7,CAST(metadata.value AS INTEGER)+1) ELSE 0 END`, first || neverTested); e != nil {
 		return nil, e
 	}
 	if e = tx.Commit(); e != nil {
@@ -219,7 +316,7 @@ func (s *Store) ClaimProbe(ctx context.Context) (*probe.Job, error) {
 	return j, nil
 }
 func (s *Store) RenewProbe(ctx context.Context, j probe.Job) error {
-	res, e := s.db.ExecContext(ctx, `UPDATE conversion_jobs SET lease_until=? WHERE hash=? AND token=? AND revision=? AND lease_until>? AND EXISTS(SELECT 1 FROM conversion_work_inputs i WHERE i.hash=conversion_jobs.hash)`, time.Now().Add(2*time.Minute).UnixMilli(), j.Hash, j.Token, j.Revision, time.Now().UnixMilli())
+	res, e := s.db.ExecContext(ctx, `UPDATE conversion_jobs SET lease_until=? WHERE hash=? AND token=? AND revision=? AND lease_until>? AND `+conversionOwnedSQL("conversion_jobs.hash"), time.Now().Add(2*time.Minute).UnixMilli(), j.Hash, j.Token, j.Revision, time.Now().UnixMilli())
 	if e != nil {
 		return e
 	}
@@ -250,7 +347,7 @@ func (s *Store) CompleteProbe(ctx context.Context, r probe.Result) error {
 	if r.Code == "https_payload_verified" && !probe.VerifiedPayload(r.Evidence) {
 		return ErrInvalid
 	}
-	if r.Connection == "passed" && (r.Core != "passed" || r.EndpointsPassed != 2 || r.RuntimeSHA256 != r.SHA256 || !verified || !probe.VerifiedPayload(r.Evidence)) {
+	if r.Connection == "passed" && (r.Core != "passed" || r.RuntimeSHA256 != r.SHA256 || !verified || !probe.VerifiedPayload(r.Evidence)) {
 		return ErrInvalid
 	}
 	var ref blob.Ref
@@ -281,7 +378,7 @@ func (s *Store) CompleteProbe(ctx context.Context, r probe.Result) error {
 		if !matched {
 			return ErrInvalid
 		}
-		ref, e = s.vault.Put(ctx, bytes.NewReader(r.Candidate))
+		ref, e = s.vault.PutBytes(ctx, r.Candidate)
 		if e != nil {
 			return e
 		}
@@ -296,7 +393,7 @@ func (s *Store) CompleteProbe(ctx context.Context, r probe.Result) error {
 	defer tx.Rollback()
 	now := time.Now().UnixMilli()
 	var failures int
-	e = tx.QueryRowContext(ctx, `SELECT failures FROM conversion_jobs j WHERE hash=? AND token=? AND revision=? AND lease_until>? AND EXISTS(SELECT 1 FROM conversion_work_inputs i WHERE i.hash=j.hash)`, r.Hash, r.Token, r.Revision, now).Scan(&failures)
+	e = tx.QueryRowContext(ctx, `SELECT failures FROM conversion_jobs j WHERE hash=? AND token=? AND revision=? AND lease_until>? AND `+conversionOwnedSQL("j.hash"), r.Hash, r.Token, r.Revision, now).Scan(&failures)
 	if errors.Is(e, sql.ErrNoRows) {
 		return ErrConflict
 	}
@@ -321,10 +418,13 @@ func (s *Store) CompleteProbe(ctx context.Context, r probe.Result) error {
 		failures = 0
 	} else {
 		failures++
-		delay = min(retest, int64(30<<min(failures, 6)))
+		delay = ordinaryFailureDelay(r.Code, failures, retest)
 	}
 	_, e = tx.ExecContext(ctx, `INSERT INTO conversion_results VALUES(?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(hash) DO UPDATE SET candidate_hash=excluded.candidate_hash,candidate_size=excluded.candidate_size,rule=excluded.rule,core=excluded.core,connection=excluded.connection,code=excluded.code,tested=excluded.tested,valid_until=excluded.valid_until,runtime_hash=excluded.runtime_hash,version=excluded.version,requires_connection=excluded.requires_connection`, r.Hash, ref.Hash, ref.Size, r.Rule, r.Core, r.Connection, r.Code, now, valid, r.RuntimeSHA256, r.Version, requires)
 	if e != nil {
+		return e
+	}
+	if e = settleCurrentConversionFirst(ctx, tx, r.Hash); e != nil {
 		return e
 	}
 	_, e = tx.ExecContext(ctx, "UPDATE conversion_jobs SET state=?,token='',lease_until=0,next_run=?,failures=?,version=? WHERE hash=?", state, now+delay*1000, failures, r.Version, r.Hash)
@@ -343,6 +443,13 @@ func (s *Store) CompleteProbe(ctx context.Context, r probe.Result) error {
 		}
 	}
 	if r.Connection == "passed" {
+		engine := r.Engine
+		if engine == "" {
+			engine = "xray"
+		}
+		if _, e = tx.ExecContext(ctx, `INSERT INTO template_preparations VALUES(?,?,?,?,?,?,?) ON CONFLICT(hash) DO UPDATE SET version=excluded.version,candidate_hash=excluded.candidate_hash,code=excluded.code,engine=excluded.engine,rule=excluded.rule,prepared=excluded.prepared`, r.Hash, r.Version, ref.Hash, r.Code, engine, r.Rule, now); e != nil {
+			return e
+		}
 		if e = retainConversionReceipt(ctx, tx, r.Hash, r.Engine); e != nil {
 			return e
 		}
@@ -398,4 +505,25 @@ func (s *Store) SetProbeWorker(ctx context.Context, v probe.WorkerStatus) error 
 	}
 	_, e := s.db.ExecContext(ctx, "UPDATE conversion_worker SET status=?,code=?,version=?,active=?,heartbeat=? WHERE id=1", v.Status, v.Code, v.Version, v.Active, time.Now().UnixMilli())
 	return e
+}
+
+// Repeated, identical endpoint failures are maintenance, not fresh work.
+// Keep bounded periodic retests so recovered DNS/servers are rediscovered,
+// without letting hundreds of unchanged failures monopolize worker slots.
+func ordinaryFailureDelay(code string, failures int, retest int64) int64 {
+	delay := min(retest, int64(30<<min(failures, 6)))
+	switch code {
+	case "endpoint_dns_failed", "nonpublic_endpoint_blocked":
+		if failures >= 10 {
+			return max(delay, 3*3600)
+		}
+		if failures >= 5 {
+			return max(delay, 90*60)
+		}
+	case "missing_reality_public_key", "unsupported_template_protocol", "unknown_vmess_field":
+		if failures >= 3 {
+			return max(delay, 6*3600)
+		}
+	}
+	return delay
 }

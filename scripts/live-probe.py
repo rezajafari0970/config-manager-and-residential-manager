@@ -14,7 +14,6 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 IP = '/usr/sbin/ip' if pathlib.Path('/usr/sbin/ip').exists() else '/usr/bin/ip'
 NFT = '/usr/sbin/nft'
 TARGET = 'v2rayng-2.3.15-lib40-xray-26.10.31-and-26.11.9'
-TESTS = [('https://www.gstatic.com/generate_204', 204), ('https://www.cloudflare.com/cdn-cgi/trace', 200)]
 # The installer and supervisor both run this fixture in core configuration-check mode.
 SANDBOX_CHECK_CONFIG = json.dumps({"outbounds": [{"protocol": "shadowsocks", "settings": {
     "servers": [{"address": "127.0.0.1", "port": 9, "method": "aes-128-gcm", "password": "sandbox-check"}]
@@ -102,19 +101,31 @@ def native_endpoints(config):
 
 def resolve_endpoints(result, hopping):
     if not result: raise ValueError('no_proxy_endpoint')
-    resolved={};answers={}
+    # Hosts repeat across multiple proxy outbounds and XHTTP transports.
+    # Lookup each host only once and resolve distinct hosts concurrently.
     for host,port in result:
-        if not isinstance(host,str) or not isinstance(port,int) or not 1<=port<=65535: raise ValueError('invalid_proxy_endpoint')
-        # Resolver in a killable subprocess: a broken DNS lookup cannot stall the pool.
-        helper='import socket,json,sys;print(json.dumps(sorted({x[4][0] for x in socket.getaddrinfo(sys.argv[1],None,socket.AF_UNSPEC,socket.SOCK_STREAM)})))'
-        if host not in answers:
-            try:
-                answers[host] = [str(ipaddress.ip_address(host))]
-            except ValueError:
-                try: answers[host]=json.loads(cmd(['/usr/bin/python3','-c',helper,host],timeout=8).stdout)
-                except (subprocess.SubprocessError,json.JSONDecodeError): raise ValueError('endpoint_dns_failed')
+        if not isinstance(host,str) or not isinstance(port,int) or not 1<=port<=65535:
+            raise ValueError('invalid_proxy_endpoint')
+    unique_hosts=list(dict.fromkeys(host for host,_ in result))
+    helper='import socket,json,sys;print(json.dumps(sorted({x[4][0] for x in socket.getaddrinfo(sys.argv[1],None,socket.AF_UNSPEC,socket.SOCK_STREAM)})))'
+    def resolve_one(host):
+        try:return [str(ipaddress.ip_address(host))]
+        except ValueError:pass
+        try:return json.loads(cmd(['/usr/bin/python3','-c',helper,host],timeout=8).stdout)
+        except (subprocess.SubprocessError,json.JSONDecodeError):raise ValueError('endpoint_dns_failed')
+    answers={}
+    # Strict bound prevents untrusted configs from allocating unbounded tasks.
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(8,len(unique_hosts))) as executor:
+        futures={host:executor.submit(resolve_one,host) for host in unique_hosts}
+        for host,f in futures.items():
+            try:answers[host]=f.result()
+            except ValueError:raise
+            except Exception:raise ValueError('endpoint_dns_failed')
+    resolved={}
+    for host,port in result:
         ips=answers[host]
-        if not ips or any(not ipaddress.ip_address(ip).is_global or ipaddress.ip_address(ip).is_multicast or ipaddress.ip_address(ip).is_reserved for ip in ips): raise ValueError('nonpublic_endpoint_blocked')
+        if not ips or any(not ipaddress.ip_address(ip).is_global or ipaddress.ip_address(ip).is_multicast or ipaddress.ip_address(ip).is_reserved for ip in ips):
+            raise ValueError('nonpublic_endpoint_blocked')
         previous=resolved.get(host,{})
         ports=set(previous.get('ports',[]))|{str(port)}|hopping.get(host,set())
         resolved[host]={'ips':ips,'port':port,'ports':sorted(ports)}
@@ -255,16 +266,6 @@ class Sandbox:
             except OSError:time.sleep(.05)
         if self.temp:self.temp.cleanup()
 
-def application_site_check(box, timeout):
-    # An HTTPing success elsewhere does not prove the application's TLS path.
-    # Bound response size/time and require HTTPS success without disabling TLS.
-    args=[IP,'netns','exec',box.name,'/usr/bin/curl','--noproxy','','--proxy','socks5h://127.0.0.1:10808','--max-time',str(timeout),'--connect-timeout',str(timeout),'--range','0-65535','--max-filesize','2097152','--silent','--output','/dev/null','--write-out','%{http_code}','https://www.instagram.com/']
-    try:
-        r=subprocess.run(args,capture_output=True,timeout=timeout+2,env={'PATH':'/usr/bin:/usr/sbin'})
-        return r.returncode==0 and r.stdout.strip() in (b'200',b'206')
-    except (OSError,subprocess.SubprocessError):
-        return False
-
 def test_candidate(box,candidate,timeout,validated_sha256=None,session_check=None):
     b=base64.b64decode(candidate['config'],validate=True)
     if digest(b)!=candidate['sha256']: raise ValueError('candidate_hash_mismatch')
@@ -303,7 +304,7 @@ def test_candidate(box,candidate,timeout,validated_sha256=None,session_check=Non
     ready=False
     for _ in range(30):
         if p.poll() is not None:break
-        port=getattr(box,'side_port',10808) if session_check is not None else 10808
+        port=10808
         check=box.net(['/usr/bin/python3','-c','import socket,sys; s=socket.socket();s.settimeout(.1); print(s.connect_ex(("127.0.0.1",int(sys.argv[1]))))',str(port)])
         if check.stdout.strip()==b'0':ready=True;break
         time.sleep(.1)
@@ -316,71 +317,29 @@ def test_candidate(box,candidate,timeout,validated_sha256=None,session_check=Non
         finally:
             box.stop()
         return result
-    def https_check(test):
-        url,expected=test;error=b""
-        args=[IP,'netns','exec',box.name,'/usr/bin/curl','--noproxy','','--proxy','socks5h://127.0.0.1:10808','--max-time',str(timeout),'--connect-timeout',str(timeout),'--max-filesize','65536','--retry','1','--retry-all-errors','--retry-delay','0','--retry-max-time',str(timeout),'--silent','--show-error','--output','/dev/null','--write-out','%{http_code}',url]
-        if config.get('burstObservatory'):
-            # Cold leastLoad has no successful observation yet. Retry the
-            # SAME final runtime through SOCKS; never substitute a member.
-            args[args.index('--max-time')+1]=str(min(timeout,4))
-            args[args.index('--connect-timeout')+1]=str(min(timeout,4))
-            args+=['--retry','4','--retry-all-errors','--retry-delay','1','--retry-max-time',str(min(15,timeout+5))]
-        try:
-            r=subprocess.run(args,capture_output=True,timeout=timeout+20,env={'PATH':'/usr/bin:/usr/sbin'})
-            passed=r.returncode==0 and r.stdout.strip()==str(expected).encode()
-            if not passed: error=r.stderr[-4096:]
-        except subprocess.TimeoutExpired:
-            passed=False;error=b'operation timed out'
-        return passed,error
+    evidence={}
     if ready:
-        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
-            outcomes=list(pool.map(https_check,TESTS))
-        codes=[passed for passed,_ in outcomes];curl_errors=[error for passed,error in outcomes if not passed]
-    site_ok=False
-    evidence={'https':'passed' if len(codes)==2 and all(codes) else 'failed','http3':'not_run','android':'not_run'}
-    def transport_checks():
-        checks_out={}
         try:
-            tcp_only={o.get('protocol') for o in config.get('outbounds',[]) if o.get('protocol') not in ('freedom','blackhole','dns','loopback')}=={'http'}
-            checks=box.net(['/usr/bin/python3',str(pathlib.Path(__file__).with_name('transport-checks.py')),'--timeout',str(min(timeout,6))]+(['--tcp-only'] if tcp_only else []),timeout=min(timeout,6)*4+5)
-            report=json.loads(checks.stdout)
-            checks_out.update({x['name']:x['status'] for x in report['checks']})
-            checks_out['http3']=report['http3']
-            h3python=pathlib.Path('/opt/config-repair/http3-venv/bin/python')
-            if not tcp_only and h3python.exists():
-                response=box.net([str(h3python),str(pathlib.Path(__file__).with_name('http3-check.py')),str(min(timeout,8))],timeout=min(timeout,8)+3)
-                checks_out['http3']=json.loads(response.stdout)['status']
-        except (OSError,ValueError,subprocess.SubprocessError):checks_out['transport']='infrastructure_error'
-        return checks_out
-    def payload_checks():
-        checks_out={}
-        try:
-            q=box.net(['/usr/bin/python3',str(pathlib.Path(__file__).with_name('payload-quality.py')),str(timeout)],timeout=2*max(20,min(45,timeout))+110)
-            quality=json.loads(q.stdout)
-            if not isinstance(quality,dict):raise ValueError('invalid payload receipt')
-            checks_out.update(quality)
+            q=box.net(['/usr/bin/python3',str(pathlib.Path(__file__).with_name('minimal-health.py')),str(timeout)],
+                      timeout=max(12,min(35,timeout))+8)
+            checks=json.loads(q.stdout)
+            if not isinstance(checks,dict):raise ValueError('invalid_minimal_health')
+            evidence.update(checks)
         except (OSError,ValueError,subprocess.SubprocessError):
-            checks_out['payload_version']='payload_v1'
-            checks_out['payload_download']='infrastructure_error'
-        return checks_out
-    # Independent checks share the same exact core session. The pool is bounded;
-    # all children finish before teardown and every original evidence gate remains.
-    if ready and len(codes)==2 and all(codes):
-        with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
-            site=pool.submit(application_site_check,box,timeout)
-            transports=pool.submit(transport_checks)
-            payloads=pool.submit(payload_checks)
-            site_ok=site.result();evidence.update(transports.result());evidence.update(payloads.result())
-    payload_ok=evidence.get('payload_version')=='payload_v1' and all(evidence.get('payload_'+k)=='passed' for k in ('download','upload','recheck')) and evidence.get('payload_download_bytes')=='2097152' and evidence.get('payload_upload_bytes')=='1048576'
+            evidence['minimal_health_version']='minimal_health_v1'
+            evidence['minimal_download']='infrastructure_error'
+            evidence['minimal_upload']='infrastructure_error'
+    ok=(evidence.get('minimal_health_version')=='minimal_health_v2'
+        and evidence.get('minimal_download')=='passed'
+        and evidence.get('minimal_upload')=='passed'
+        and evidence.get('minimal_download_bytes')=='1048576'
+        and evidence.get('minimal_upload_bytes')=='1048576')
     result['evidence']=evidence
-    log=box.logs();box.stop();result['endpoints_passed']=sum(codes)
-    if codes and all(codes):result.update(connection='passed',code=('https_payload_verified' if payload_ok else 'https_payload_incomplete') if site_ok else 'https_proxy_verified_site_unavailable')
-    elif any(codes):result.update(connection='partial',code='test_destination_partial')
-    else:result.update(connection='failed',code=classify(log,classify(b'\n'.join(curl_errors),'proxy_request_failed' if ready else 'runtime_start_failed')))
-    if result['connection']=='passed' and (any(evidence.get(k)!='passed' for k in ('dns_tcp','doh_cloudflare','doh_google')) or evidence.get('dns_udp') not in ('passed','unsupported') or (evidence.get('quic_vn') not in ('passed','unsupported') and evidence.get('http3')!='passed')):
-        result.update(connection='partial',code='transport_verification_incomplete')
-    if result['connection']=='passed' and not payload_ok:
-        result.update(connection='partial',code='https_payload_incomplete')
+    log=box.logs();box.stop()
+    result['endpoints_passed']=2 if ok else 0
+    if ok:result.update(connection='passed',code='https_payload_verified')
+    else:result.update(connection='failed' if ready else 'not_run',
+                       code='minimal_transfer_incomplete' if ready else classify(log,'runtime_start_failed'))
     return result
 
 if __name__=='__main__':

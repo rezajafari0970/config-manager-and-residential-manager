@@ -5,6 +5,7 @@ import (
 	"errors"
 	"github.com/rezajafari0970/config-manager-and-residential-manager/internal/networkclass"
 	"net/http"
+	"slices"
 	"strings"
 )
 
@@ -20,18 +21,113 @@ func (s *Server) networkURL(axis, group, file string) string {
 
 type networkGroup struct {
 	networkclass.Group
-	Raw             int                `json:"raw_count"`
-	Inventory       int                `json:"inventory_count"`
-	Coverage        ConversionCoverage `json:"coverage"`
-	NativeReady     int                `json:"native_ready"`
-	XrayReady       int                `json:"xray_ready"`
-	AllURL          string             `json:"all_url"`
-	NativeURL       string             `json:"native_url"`
-	NativeSingleURL string             `json:"native_single_url"`
-	ReceivedURL     string             `json:"received_url"`
-	Ready           int                `json:"ready_count"`
-	RawURL          string             `json:"raw_url"`
-	SingleURL       string             `json:"single_url"`
+	OldestObserved    int64              `json:"oldest_observed_at,omitempty"`
+	NewestObserved    int64              `json:"newest_observed_at,omitempty"`
+	Raw               int                `json:"raw_count"`
+	HistoricalPending int                `json:"historical_pending"`
+	RoutePending      int                `json:"route_pending"`
+	RouteInsufficient int                `json:"route_insufficient"`
+	RouteFailures     map[string]int     `json:"route_failures,omitempty"`
+	Inventory         int                `json:"inventory_count"`
+	Coverage          ConversionCoverage `json:"coverage"`
+	NativeReady       int                `json:"native_ready"`
+	XrayReady         int                `json:"xray_ready"`
+	AllURL            string             `json:"all_url"`
+	NativeURL         string             `json:"native_url"`
+	NativeSingleURL   string             `json:"native_single_url"`
+	ReceivedURL       string             `json:"received_url"`
+	Ready             int                `json:"ready_count"`
+	RawURL            string             `json:"raw_url"`
+	SingleURL         string             `json:"single_url"`
+}
+
+func (g *networkGroup) addCurrent(n networkEntry, now int64) {
+	g.Inventory++
+	g.Coverage.Add(n.Conversion, now)
+	// The service categories replace the generally healthy entry in the
+	// publication partition. Attempt counters keep the true connection result.
+	switch n.routeStatus {
+	case "pending":
+		g.Coverage.Ready--
+		g.RoutePending++
+	case "insufficient":
+		g.Coverage.Ready--
+		g.RouteInsufficient++
+	default:
+		if n.Healthy(now) {
+			g.Raw++
+			g.Ready++
+			if n.Engine == "sing-box" {
+				g.NativeReady++
+			} else {
+				g.XrayReady++
+			}
+		}
+	}
+}
+
+// Accumulate each identity only into its own groups. The returned order and
+// signing scopes follow the registry, including groups with no current members.
+func (s *Server) networkGroups(axis string, registry []networkclass.Group, entries []networkEntry, now int64) []networkGroup {
+	groups := make([]networkGroup, 0, len(registry))
+	indices := make(map[string]int, len(registry))
+	for _, g := range registry {
+		if !networkclass.ValidGroup(axis, g.ID) {
+			continue
+		}
+		indices[g.ID] = len(groups)
+		groups = append(groups, networkGroup{Group: g, RawURL: s.networkURL(axis, g.ID, "raw.txt"), SingleURL: s.networkURL(axis, g.ID, "next.json"), AllURL: s.networkURL(axis, g.ID, "configs.json"), NativeURL: s.networkURL(axis, g.ID, "native.jsonl"), NativeSingleURL: s.networkURL(axis, g.ID, "native-next.json"), ReceivedURL: s.networkURL(axis, g.ID, "received.txt")})
+	}
+	for i := range entries {
+		n := &entries[i]
+		add := func(id string) {
+			index, ok := indices[id]
+			if !ok {
+				return
+			}
+			g := &groups[index]
+			g.addCurrent(*n, now)
+			if axis != "cdn" && len(n.routeFailures) > 0 {
+				if g.RouteFailures == nil {
+					g.RouteFailures = make(map[string]int)
+				}
+				for _, key := range n.routeFailures {
+					g.RouteFailures[key]++
+				}
+			}
+			if (axis == "datacenter" || id == "ipv6-exit") && n.Healthy(now) && n.Tested > 0 {
+				if g.OldestObserved == 0 || n.Tested < g.OldestObserved {
+					g.OldestObserved = n.Tested
+				}
+				if n.Tested > g.NewestObserved {
+					g.NewestObserved = n.Tested
+				}
+			}
+		}
+		switch axis {
+		case "datacenter":
+			for j, id := range n.ExitLabels {
+				if !slices.Contains(n.ExitLabels[:j], id) {
+					add(id)
+				}
+			}
+			for j, id := range n.HistoricalExitLabels {
+				if idx, ok := indices[id]; ok && !slices.Contains(n.ExitLabels, id) && !slices.Contains(n.HistoricalExitLabels[:j], id) {
+					groups[idx].HistoricalPending++
+				}
+			}
+		case "cdn":
+			add(n.CDN)
+		case "address":
+			if n.LiteralIPv6 {
+				add("ipv6")
+			}
+			if n.ExitIPv6 {
+				add("ipv6-exit")
+			}
+		}
+	}
+	return groups
 }
 
 func (s *Server) networkSummary(w http.ResponseWriter, r *http.Request) {
@@ -46,48 +142,64 @@ func (s *Server) networkSummary(w http.ResponseWriter, r *http.Request) {
 		failure(w, e)
 		return
 	}
-	groups := func(axis string, items []networkclass.Group) []networkGroup {
-		out := []networkGroup{}
-		for _, g := range items {
-			v := networkGroup{Group: g, RawURL: s.networkURL(axis, g.ID, "raw.txt"), SingleURL: s.networkURL(axis, g.ID, "next.json")}
-			v.AllURL = s.networkURL(axis, g.ID, "configs.json")
-			v.NativeURL = s.networkURL(axis, g.ID, "native.jsonl")
-			v.NativeSingleURL = s.networkURL(axis, g.ID, "native-next.json")
-			v.ReceivedURL = s.networkURL(axis, g.ID, "received.txt")
-			for _, n := range entries {
-				id := n.group(axis)
-				if id != g.ID {
-					continue
-				}
-				v.Inventory++
-				v.Coverage.Add(n.Conversion, readStamp(ctx))
-				if n.Healthy(readStamp(ctx)) {
-					v.Raw++
-					v.Ready++
-					if n.Engine == "sing-box" {
-						v.NativeReady++
-					} else {
-						v.XrayReady++
-					}
-				}
-			}
-			out = append(out, v)
-		}
-		return out
-	}
+	now := readStamp(ctx)
+	datacenters := s.networkGroups("datacenter", networkclass.Datacenters, entries, now)
+	cdns := s.networkGroups("cdn", networkclass.CDNs, entries, now)
+	addresses := s.networkGroups("address", []networkclass.Group{networkclass.IPv6, {ID: "ipv6-exit", Name: "IPv6 — خروجی واقعی تونل"}}, entries, now)
+	exitSummary := map[string]int{"verified": 0, "multi": 0, "unknown": 0, "pending": 0}
 	pending := 0
+	var inputCoverage ConversionCoverage
+	pendingReasons := make(map[string]int)
 	for _, n := range entries {
+		inputCoverage.Add(n.Conversion, readStamp(ctx))
+		if n.ExitStatus == "pending" {
+			pendingReasons[n.exitPendingReason]++
+		}
+		if _, ok := exitSummary[n.ExitStatus]; ok {
+			exitSummary[n.ExitStatus]++
+		} else {
+			exitSummary["pending"]++
+		}
 		if n.Reason == "pending_or_expired" {
 			pending++
 		}
 	}
 	feeds := map[string]map[string]int64{}
-	for _, f := range networkclass.AllFeeds() {
-		var expires, refresh int64
-		_ = s.store.read(ctx).QueryRowContext(ctx, "SELECT expires,refresh FROM network_cache WHERE key=?", "feed/"+f.ID).Scan(&expires, &refresh)
-		feeds[f.ID] = map[string]int64{"expires": expires, "refresh": refresh}
+	activeFeedKeys := map[string]map[string]int64{}
+	// Read all inventory clocks with one query, including empty/missing providers.
+	for _, feed := range networkclass.AllFeeds() {
+		clock := map[string]int64{"expires": 0, "refresh": 0}
+		feeds[feed.ID] = clock
+		activeFeedKeys[networkclass.InventoryCacheKey(feed.ID)] = clock
 	}
-	respond(w, 200, map[string]any{"datacenters": groups("datacenter", networkclass.Datacenters), "cdns": groups("cdn", networkclass.CDNs), "ipv6": groups("address", []networkclass.Group{networkclass.IPv6})[0], "total": len(entries), "pending": pending, "feeds": feeds, "now": readStamp(ctx)})
+	rows, err := s.store.read(ctx).QueryContext(ctx, "SELECT key,expires,refresh FROM network_cache WHERE key GLOB 'feed/*'")
+	if err != nil {
+		failure(w, err)
+		return
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var key string
+		var expires, refresh int64
+		if err := rows.Scan(&key, &expires, &refresh); err != nil {
+			failure(w, err)
+			return
+		}
+		if clock := activeFeedKeys[key]; clock != nil {
+			clock["expires"] = expires
+			clock["refresh"] = refresh
+		}
+	}
+	if err := rows.Err(); err != nil {
+		failure(w, err)
+		return
+	}
+	ingress, err := networkIngressCoverage(ctx, s.store.read(ctx))
+	if err != nil {
+		failure(w, err)
+		return
+	}
+	respond(w, 200, map[string]any{"datacenters": datacenters, "cdns": cdns, "ipv6": addresses[0], "ipv6_exit": addresses[1], "total": len(entries), "pending": pending, "ingress_coverage": ingress, "input_coverage": inputCoverage, "exit_summary": exitSummary, "exit_pending_reasons": pendingReasons, "network_version": networkclass.ExitVersion, "feeds": feeds, "now": now})
 }
 func (s *Server) networkExport(w http.ResponseWriter, r *http.Request) {
 	axis, group, file := r.PathValue("axis"), r.PathValue("group"), r.PathValue("file")
@@ -143,7 +255,7 @@ func networkSnapshotCurrent(before, current []networkEntry) bool {
 		if n.ID != captured.ID {
 			continue
 		}
-		if n.Hash != captured.Hash || n.CandidateHash != captured.CandidateHash {
+		if n.Hash != captured.Hash || n.CandidateHash != captured.CandidateHash || n.ExportCountry != captured.ExportCountry {
 			return false
 		}
 		next++

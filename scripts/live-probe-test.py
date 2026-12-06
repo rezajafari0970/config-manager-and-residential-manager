@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Unprivileged regression tests. Kernel sandbox acceptance is --self-test."""
-import base64, copy, importlib.util, json, pathlib, tempfile, unittest, subprocess
+import base64, copy, importlib.util, json, pathlib, tempfile, unittest, subprocess, threading, time
 from types import SimpleNamespace
 from unittest.mock import patch
 spec=importlib.util.spec_from_file_location('probe',pathlib.Path(__file__).with_name('live-probe.py'))
@@ -33,19 +33,6 @@ class ProbeTests(unittest.TestCase):
   with self.assertRaisesRegex(ValueError,'namespace_slot_capacity'):p.Sandbox('/synthetic/core','abcdef',8191,prefix='crw')
   with self.assertRaisesRegex(ValueError,'namespace_address_capacity'):p.Sandbox('/synthetic/core','abcdef',-1)
 
- def test_site_health_requires_successful_tls_and_expected_http(self):
-  box=SimpleNamespace(name='synthetic')
-  for rc,status,expected in [(0,b'200',True),(0,b'206',True),(35,b'200',False),(0,b'403',False),(0,b'302',False),(63,b'200',False),(0,b'000',False)]:
-   with patch.object(p.subprocess,'run',return_value=SimpleNamespace(returncode=rc,stdout=status)) as run:
-    self.assertEqual(p.application_site_check(box,7),expected)
-    args=run.call_args.args[0]
-    self.assertIn('socks5h://127.0.0.1:10808',args)
-    self.assertNotIn('--insecure',args)
-    self.assertEqual(args[-1],'https://www.instagram.com/')
-    self.assertEqual(run.call_args.kwargs['timeout'],9)
-  with patch.object(p.subprocess,'run',side_effect=subprocess.TimeoutExpired('curl',7)):
-   self.assertFalse(p.application_site_check(box,7))
-
  def test_classification_removed_tls(self):
   self.assertEqual(p.classify('The feature "allowInsecure" has been removed','unknown'),'removed_allow_insecure')
   self.assertEqual(p.classify('trojan without TLS is prohibited','unknown'),'public_endpoint_requires_tls')
@@ -70,6 +57,32 @@ class ProbeTests(unittest.TestCase):
    with self.assertRaisesRegex(ValueError,'nonpublic_endpoint_blocked'):p.endpoints(cfg)
   with self.assertRaisesRegex(ValueError,'invalid_download_endpoint'):
    p.download_endpoints({'xhttpSettings':{'downloadSettings':{'host':'not-a-dial-target'}}})
+
+ def test_distinct_dns_hosts_resolve_concurrently_and_keep_port_sets(self):
+  class R:stdout=b'["1.1.1.1"]'
+  count=0
+  def slowly(*args,**kwargs):
+   nonlocal count
+   count+=1
+   time.sleep(.09)
+   return R()
+  pairs=[('a.example',443),('b.example',443),('c.example',8443),('a.example',8443)]
+  start=time.monotonic()
+  with patch.object(p,'cmd',side_effect=slowly):
+   resolved=p.resolve_endpoints(pairs,{})
+  elapsed=time.monotonic()-start
+  self.assertEqual(count,3)
+  self.assertLess(elapsed,.25, "sequential DNS blocked the whole worker")
+  self.assertEqual(set(resolved['a.example']['ports']),{'443','8443'})
+
+ def test_dns_failure_does_not_override_private_address_guard(self):
+  class R:stdout=b'["127.0.0.1"]'
+  with patch.object(p,'cmd',return_value=R()):
+   with self.assertRaisesRegex(ValueError,'nonpublic_endpoint_blocked'):
+    p.resolve_endpoints([('one.example',443)],{})
+  with patch.object(p,'cmd',side_effect=subprocess.TimeoutExpired(cmd=['dns'],timeout=8)):
+   with self.assertRaisesRegex(ValueError,'endpoint_dns_failed'):
+    p.resolve_endpoints([('one.example',443)],{})
 
  def test_no_direct_success(self):
   c={'inbounds':[],'outbounds':[{'protocol':'freedom','settings':{},'tag':'direct'},{'protocol':'trojan','settings':{'address':'example.com','port':443,'password':'synthetic'}}],'routing':{'rules':[{'outboundTag':'direct','domain':['example.org']}]}}

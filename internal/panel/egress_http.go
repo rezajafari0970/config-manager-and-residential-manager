@@ -14,7 +14,7 @@ import (
 
 func (s *Store) registerPrivateEgress(mux *http.ServeMux) {
 	mux.HandleFunc("POST /egress/ready", func(w http.ResponseWriter, r *http.Request) {
-		ready, err := s.egressReady(r.Context())
+		ready, err := s.egressReadyCached(r.Context())
 		if err != nil {
 			failure(w, err)
 			return
@@ -49,13 +49,7 @@ func (s *Store) registerPrivateEgress(mux *http.ServeMux) {
 		respond(w, 200, true)
 	})
 	mux.HandleFunc("POST /egress/complete", func(w http.ResponseWriter, r *http.Request) {
-		r.Body = http.MaxBytesReader(w, r.Body, egress.MaxCompletionBytes)
-		var c egress.Completion
-		if decode(r, &c) != nil {
-			failure(w, ErrInvalid)
-			return
-		}
-		if e := s.CompleteEgress(r.Context(), c); e != nil {
+		if e := s.readEgressCompletion(w, r); e != nil {
 			failure(w, e)
 			return
 		}
@@ -80,6 +74,27 @@ func (s *Store) registerPrivateEgress(mux *http.ServeMux) {
 	})
 }
 
+// Admit before reading the body so waiting workers never accumulate decoded
+// four-megabyte reports. A slow worker uses no database admission until its
+// receipt and candidate are ready, and releases the slot before writing its ACK.
+func (s *Store) readEgressCompletion(w http.ResponseWriter, r *http.Request) error {
+	select {
+	case s.egressCompletions <- struct{}{}:
+		defer func() { <-s.egressCompletions }()
+	case <-r.Context().Done():
+		return r.Context().Err()
+	}
+	if err := r.Context().Err(); err != nil {
+		return err
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, egress.MaxCompletionBytes)
+	var c egress.Completion
+	if err := decode(r, &c); err != nil {
+		return err
+	}
+	return s.CompleteEgress(r.Context(), c)
+}
+
 type egressModule struct{ s *Server }
 
 func (m egressModule) Register(mux *http.ServeMux) {
@@ -90,6 +105,8 @@ func (m egressModule) Register(mux *http.ServeMux) {
 		})
 	}
 	mux.HandleFunc("GET /api/egress", m.state)
+	mux.HandleFunc("GET /api/egress/stats", m.stats)
+	mux.HandleFunc("GET /api/egress/evidence/{hash}", m.evidence)
 	mux.HandleFunc("GET /api/egress/source-coverage", m.sourceCoverage)
 	// Residential execution is automatic; no public manual queue mutation.
 
@@ -105,217 +122,6 @@ func (m egressModule) links() map[string]string {
 	}
 	return out
 }
-func (m egressModule) state(w http.ResponseWriter, r *http.Request) {
-	ctx, finish, e := m.s.store.readSnapshot(r.Context())
-	if e != nil {
-		failure(w, e)
-		return
-	}
-	defer finish()
-	db, e := freezeEgress(ctx, m.s.store.read(ctx))
-	if e != nil {
-		failure(w, e)
-		return
-	}
-	inventory, e := readEgressInventoryCounts(ctx, db)
-	if e != nil {
-		failure(w, e)
-		return
-	}
-	counts := inventory.states
-	var status, code string
-	var heartbeat int64
-	var active int
-	if e = db.QueryRowContext(ctx, "SELECT status,code,heartbeat,active FROM egress_worker").Scan(&status, &code, &heartbeat, &active); e != nil {
-		failure(w, e)
-		return
-	}
-	offset, _ := strconv.Atoi(r.URL.Query().Get("offset"))
-	if offset < 0 {
-		offset = 0
-	}
-	if offset > 1000000 {
-		offset = 1000000
-	}
-	table := "egress_export_eligible"
-	filter := ""
-	publicationFlags := "1,1"
-	if r.URL.Query().Get("view") == "diagnostics" {
-		table = "egress_inventory"
-		publicationFlags = `EXISTS(SELECT 1 FROM egress_network_eligible e WHERE e.hash=j.hash),
- EXISTS(SELECT 1 FROM egress_export_eligible e WHERE e.hash=j.hash)`
-	}
-	reportColumn := "report"
-	if r.URL.Query().Get("brief") == "1" {
-		reportColumn = "json_object('code',coalesce(json_extract(report,'$.code'),''))"
-	}
-	args := []any{readStamp(ctx), readStamp(ctx) - egress.CountryWindow}
-	if hash := r.URL.Query().Get("hash"); hash != "" {
-		if !validDigest(hash) {
-			failure(w, ErrInvalid)
-			return
-		}
-		filter += " AND hash=?"
-		args = append(args, hash)
-		offset = 0
-	}
-	args = append(args, offset)
-	// Limit before joining private network receipts. A hold belongs to the
-	// identity, while the latest assessment belongs to the exact tested bytes.
-	query := `SELECT j.hash,j.kind,j.state,j.reason,j.revision,j.tested,j.valid_until,j.format,j.decision,j.proof,
- CASE WHEN n.hash=j.hash AND n.candidate_hash=j.candidate_hash AND n.checked_at=j.tested THEN n.summary ELSE '{}' END,
- coalesce(n.held,0),coalesce(n.clean_rounds,0),CASE WHEN n.held=1 THEN n.last_adverse ELSE '{}' END,
- CASE WHEN v.identity IS NULL THEN '' WHEN v.attempts<2 OR (j.token!='' AND j.lease_until>?) THEN 'pending' ELSE 'inconclusive' END,` + publicationFlags + `,
- (SELECT json_group_array(name) FROM (SELECT DISTINCT s.name FROM memberships m JOIN sources s ON s.id=m.source_id WHERE m.artifact_id=u.identity ORDER BY s.name)),
- (SELECT json_group_array(country) FROM (SELECT c.country FROM egress_countries c WHERE c.hash=j.hash AND c.last_seen>? ORDER BY c.country)),
- coalesce(h.status,''),coalesce(h.checked_at,0),coalesce(h.valid_until,0)
- FROM (SELECT hash,candidate_hash,kind,state,reason,revision,tested,valid_until,format,token,lease_until,decision,` + reportColumn + ` AS proof
- FROM ` + table + ` WHERE state!='DELETED'` + filter + ` ORDER BY tested DESC,hash LIMIT 50 OFFSET ?) j
- LEFT JOIN egress_unique u ON u.hash=j.hash LEFT JOIN egress_network_results n ON n.identity=u.identity LEFT JOIN egress_network_review v ON v.identity=u.identity
- LEFT JOIN egress_health h ON h.hash=j.hash ORDER BY j.tested DESC,j.hash`
-	rows, e := db.QueryContext(ctx, query, args...)
-	if e != nil {
-		failure(w, e)
-		return
-	}
-	entries := []map[string]any{}
-	for rows.Next() {
-		var h, kind, state, reason, format, decision, report, network, adverse, review string
-		var held, eligible, published bool
-		var cleanRounds int
-		var rev, tested, until, checked, valid int64
-		var sources, countries, health string
-		if e = rows.Scan(&h, &kind, &state, &reason, &rev, &tested, &until, &format, &decision, &report, &network, &held, &cleanRounds, &adverse, &review, &eligible, &published, &sources, &countries, &health, &checked, &valid); e != nil {
-			rows.Close()
-			failure(w, e)
-			return
-		}
-		var assessment map[string]json.RawMessage
-		var lastAdverse egress.NetworkVerdict
-		if e = json.Unmarshal([]byte(decision), &assessment); e == nil && held {
-			e = json.Unmarshal([]byte(adverse), &lastAdverse)
-		}
-		if e != nil || assessment == nil || !json.Valid([]byte(network)) {
-			rows.Close()
-			failure(w, fmt.Errorf("invalid stored Ads assessment for %s", h))
-			return
-		}
-		// Save the route-only verdict that older workers called RESIDENTIAL.
-		// The projection retains all domain/transport details and unknown fields.
-		route := map[string]json.RawMessage{
-			"state": assessment["state"], "reason": assessment["reason"], "route": assessment["route"],
-			"qualified_at_test": assessment["eligible"], "valid_until": assessment["until"],
-		}
-		if string(route["state"]) == `"RESIDENTIAL"` {
-			route["state"] = json.RawMessage(`"ADS_SPLIT"`)
-		}
-		if state == "RESIDENTIAL" && !eligible {
-			state = "ADS_SPLIT"
-			switch {
-			case held:
-				reason = "ads_hosting_exit"
-				if lastAdverse.State == "mixed" {
-					reason = "ads_mixed_exit"
-				}
-			case review != "":
-				reason = "ads_network_under_review"
-			case until <= readStamp(ctx):
-				reason = "ads_proof_expired"
-			default:
-				reason = "ads_route_ineligible"
-			}
-		}
-		if !eligible {
-			until = 0
-		}
-		assessment["network"] = json.RawMessage(network)
-		assessment["state"], _ = json.Marshal(state)
-		assessment["reason"], _ = json.Marshal(reason)
-		assessment["eligible"], _ = json.Marshal(eligible)
-		assessment["until"], _ = json.Marshal(until)
-		assessment["published"], _ = json.Marshal(published)
-		entry := map[string]any{"hash": h, "kind": kind, "state": state, "route_assessment": route,
-			"network": json.RawMessage(network), "network_held": held, "network_review": review, "network_clean_rounds": cleanRounds, "last_adverse": json.RawMessage(adverse),
-			"residential_eligible": eligible, "published": published, "reason": reason, "revision": rev, "tested": tested, "valid_until": until, "format": format, "decision": assessment, "report": json.RawMessage(report),
-			"sources": json.RawMessage(sources), "countries": json.RawMessage(countries)}
-		if health != "" {
-			entry["health"] = map[string]any{"status": health, "checked_at": checked, "valid_until": valid, "fresh": valid > readStamp(ctx)}
-		}
-		entries = append(entries, entry)
-	}
-	if e = rows.Err(); e != nil {
-		rows.Close()
-		failure(w, e)
-		return
-	}
-	rows.Close()
-	var completed, definitive, completed10, definitive10, unique5, unique10, conclusive5, conclusive10, firstSettled5, previouslySettled5 int
-	now := readStamp(ctx)
-	start5 := now - 300000
-	if e = db.QueryRowContext(ctx, `SELECT coalesce(sum(e.at>?),0),coalesce(sum(e.at>? AND e.definitive=1),0),count(*),coalesce(sum(e.definitive),0),
- count(DISTINCT CASE WHEN e.at>? THEN e.hash END),count(DISTINCT e.hash),
- count(DISTINCT CASE WHEN e.at>? AND e.definitive=1 THEN e.hash END),count(DISTINCT CASE WHEN e.definitive=1 THEN e.hash END),
- count(DISTINCT CASE WHEN e.at>? AND e.definitive=1 AND s.at>? AND s.at<=? THEN e.hash END),
- count(DISTINCT CASE WHEN e.at>? AND e.definitive=1 AND s.at<=? THEN e.hash END)
- FROM egress_events e LEFT JOIN egress_settlements s ON s.hash=e.hash WHERE e.at>? AND e.at<=?`, start5, start5, start5, start5, start5, start5, now, start5, start5, now-600000, now).
-		Scan(&completed, &definitive, &completed10, &definitive10, &unique5, &unique10, &conclusive5, &conclusive10, &firstSettled5, &previouslySettled5); e != nil {
-		failure(w, e)
-		return
-	}
-	metrics, err := egressMetricState(ctx, db)
-	if err != nil {
-		failure(w, err)
-		return
-	}
-	countryInfo, err := countryState(ctx, db)
-	if err != nil {
-		failure(w, err)
-		return
-	}
-	lifecycle, err := lifecycleState(ctx, db)
-	if err != nil {
-		failure(w, err)
-		return
-	}
-	accounting, err := inventory.accounting(ctx, db)
-	if err != nil {
-		failure(w, err)
-		return
-	}
-	queue := accounting["queue"].(map[string]int)
-	due, activeLeases := queue["due"], queue["running"]
-	run, err := egressRunState(ctx, db)
-	if err != nil {
-		failure(w, err)
-		return
-	}
-	missing := accounting["coverage_missing"]
-	pub := accounting["publication"].(map[string]int)
-	retained, eligible := pub["retained"], pub["eligible"]
-	counts["ADS_SPLIT"] += counts["RESIDENTIAL"] - eligible
-	counts["RESIDENTIAL"] = eligible
-	iran, err := iranState(ctx, db, readStamp(ctx))
-	if err != nil {
-		failure(w, err)
-		return
-	}
-	profileStats, err := egressProfileSummary(ctx, db)
-	if err != nil {
-		failure(w, err)
-		return
-	}
-	var reviewPending, reviewInconclusive int
-	if e = db.QueryRowContext(ctx, `SELECT count(*) FILTER(WHERE pending),count(*) FILTER(WHERE NOT pending) FROM (SELECT v.attempts<2 OR (j.token!='' AND j.lease_until>?) AS pending FROM egress_network_review v JOIN egress_unique u ON u.identity=v.identity JOIN egress_inventory j ON j.hash=u.hash)`, readStamp(ctx)).Scan(&reviewPending, &reviewInconclusive); e != nil {
-		failure(w, e)
-		return
-	}
-	var dcRejected int
-	if e = db.QueryRowContext(ctx, "SELECT count(*) "+datacenterRejectedFrom).Scan(&dcRejected); e != nil {
-		failure(w, e)
-		return
-	}
-	respond(w, 200, map[string]any{"datacenter_rejections": map[string]any{"count": dcRejected, "review_pending": reviewPending, "review_inconclusive": reviewInconclusive, "raw_url": m.datacenterRejectedURL()}, "profile_stats": profileStats, "profiles": egress.Profiles(), "rescan": run, "now": readStamp(ctx), "accounting": accounting, "iran_guard": iran, "metrics": metrics, "queue": map[string]any{"due": due, "recoverable_leases": inventory.recoverable, "active_leases": activeLeases}, "lifecycle": lifecycle, "coverage_missing": missing, "retained": retained, "country": countryInfo, "throughput": map[string]any{"target_5m": 500, "first_settled_5m": firstSettled5, "previously_settled_5m": previouslySettled5, "settlement_unknown_5m": conclusive5 - firstSettled5 - previouslySettled5, "unique_definitive_5m": conclusive5, "unique_definitive_10m": conclusive10, "unique_5m": unique5, "unique_10m": unique10, "completed_5m": completed, "definitive_5m": definitive, "completed_10m": completed10, "definitive_10m": definitive10, "target_10m": 1000, "max_workers": egress.MaxWorkers}, "version": egress.Version, "total": inventory.total, "pending": inventory.first, "partial": inventory.partial, "eligible": eligible, "counts": counts, "entries": entries, "offset": offset, "links": m.links(), "domains": egress.Domains, "targets": egress.Targets(), "worker": map[string]any{"status": status, "heartbeat": heartbeat, "active": active, "code": code}, "classification": "At least one complete Ads profile must pass the route and delivery checks in raw and template. A hosting exit blocks publication when two waves independently separate that Ads flow from same-family ordinary Google and independent controls. Shared hosting and observations with insufficient comparisons are reported separately. An unresolved hosting observation withholds the affected profile. Unknown network ownership alone does not block it.", "scope": "TCP HTTP/1.1 / versioned Ads profiles / same-family stable controls including ordinary Google / raw and template; source-unobservable controls and QUIC remain unknown"})
-}
 
 type egressExportEntry struct {
 	Hash          string
@@ -324,15 +130,40 @@ type egressExportEntry struct {
 	Turn          int64 `json:"-"`
 	Format        string
 	Countries     []string
+	ExportCountry string
 	Coverage      string
 	Profiles      []string
 	SharedHosting []egressSharedHost
+}
+
+// Only the current Ads geolocation receipt describes the exported route.
+// egress_countries is a rolling history used separately by the country filter.
+const egressExportCountriesSQL = `CASE WHEN g.complete=1 AND g.status='located'
+ AND g.valid_until>CAST(unixepoch('subsec')*1000 AS INTEGER) AND json_valid(g.summary)
+ THEN coalesce(json_extract(g.summary,'$.countries'),'[]') ELSE '[]' END`
+
+func egressExportCountry(countries string) string {
+	var codes []string
+	if json.Unmarshal([]byte(countries), &codes) != nil || len(codes) == 0 {
+		return ""
+	}
+	result := codes[0]
+	for _, code := range codes {
+		if !egress.ValidCountry(code) {
+			return ""
+		}
+		if code != codes[0] {
+			result = exportCountryMultiple
+		}
+	}
+	return result
 }
 
 func egressSnapshot(ctx context.Context, q databaseQuery) ([]egressExportEntry, string, error) {
 	// Read membership and country history in one statement. The final check runs
 	// under the writer reservation, so a query per config would delay renewals.
 	rows, e := q.QueryContext(ctx, `SELECT e.hash,e.candidate_hash,min(e.valid_until,e.network_valid_until,g.valid_until,h.valid_until,c.last_seen+?),e.format,c.country,
+ CASE WHEN g.checked_at=e.tested THEN `+egressExportCountriesSQL+` ELSE '[]' END,
  coalesce(json_extract(e.decision,'$.ads_coverage'),''),coalesce(json_extract(e.decision,'$.qualified_profiles'),'[]'),
  coalesce(json_extract(n.summary,'$.shared_hosting'),'[]'),coalesce(t.turn,0)
  FROM egress_export_eligible e JOIN egress_geo_results g ON g.hash=e.hash JOIN egress_health h ON h.hash=e.hash
@@ -347,11 +178,12 @@ func egressSnapshot(ctx context.Context, q databaseQuery) ([]egressExportEntry, 
 	out := []egressExportEntry{}
 	for rows.Next() {
 		var x egressExportEntry
-		var country, profiles, shared string
-		if e = rows.Scan(&x.Hash, &x.Candidate, &x.Until, &x.Format, &country, &x.Coverage, &profiles, &shared, &x.Turn); e != nil {
+		var country, currentCountries, profiles, shared string
+		if e = rows.Scan(&x.Hash, &x.Candidate, &x.Until, &x.Format, &country, &currentCountries, &x.Coverage, &profiles, &shared, &x.Turn); e != nil {
 			return nil, "", e
 		}
 		if len(out) == 0 || out[len(out)-1].Hash != x.Hash {
+			x.ExportCountry = egressExportCountry(currentCountries)
 			if e = json.Unmarshal([]byte(profiles), &x.Profiles); e != nil {
 				return nil, "", e
 			}
@@ -444,6 +276,7 @@ func (m egressModule) exportAttempt(w http.ResponseWriter, r *http.Request, form
 	spool.array = format == "configs.json"
 	count := 0
 	size := int64(0)
+	var singleLabel string
 	formats := map[string]bool{}
 	for _, x := range entries {
 		if chosen != "" && chosen != x.Hash {
@@ -468,6 +301,14 @@ func (m egressModule) exportAttempt(w http.ResponseWriter, r *http.Request, form
 			http.Error(w, "invalid export structure", 503)
 			return
 		}
+		body, e = renderCountryExport(body, x.ExportCountry)
+		if e != nil {
+			http.Error(w, "unable to label verified output", http.StatusServiceUnavailable)
+			return
+		}
+		if chosen != "" {
+			singleLabel = countryExportLabel(x.ExportCountry)
+		}
 		size += int64(len(body))
 		if size > 256<<20 {
 			http.Error(w, "export too large", 503)
@@ -481,6 +322,11 @@ func (m egressModule) exportAttempt(w http.ResponseWriter, r *http.Request, form
 		formats[x.Format] = true
 	}
 	if e = spool.Rewind(); e != nil {
+		failure(w, e)
+		return
+	}
+	info, e := spool.file.Stat()
+	if e != nil {
 		failure(w, e)
 		return
 	}
@@ -552,6 +398,9 @@ func (m egressModule) exportAttempt(w http.ResponseWriter, r *http.Request, form
 		w.Header().Set("Content-Type", "application/json")
 	}
 	w.Header().Set("Content-Disposition", "inline")
+	if chosen != "" {
+		setSingleExportTitle(w, singleLabel, ".json")
+	}
 	w.Header().Set("X-Egress-Generation", generation)
 	w.Header().Set("X-Country-Policy", "any-observed-country-selected; 24h; GeoIP-estimate")
 	w.Header().Set("X-Config-Count", strconv.Itoa(count))
@@ -561,6 +410,7 @@ func (m egressModule) exportAttempt(w http.ResponseWriter, r *http.Request, form
 	setEgressScopeHeaders(w.Header(), finalEntries, chosen)
 	w.Header().Set("X-Egress-Evidence", "authenticated-Ads-peer-reported; finite TCP scope")
 	w.Header().Set("X-Config-Formats", fmt.Sprint(formats))
+	w.Header().Set("Content-Length", strconv.FormatInt(info.Size(), 10))
 	w.Header().Set("X-Content-SHA256", spool.Hash())
 	if r.Method != http.MethodHead {
 		spool.WriteTo(w)

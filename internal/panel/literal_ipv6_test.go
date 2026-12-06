@@ -9,6 +9,8 @@ import (
 )
 
 func TestLiteralIPv6ExportsIgnoreDNSMetadataAndReuseProof(t *testing.T) {
+	// Pin the country of the exit witnessed by classifyFixture, independent of host datasets.
+	testExportGeo(t, map[string]string{"5.9.1.2": "DE"})
 	s := testStore(t)
 	ctx := context.Background()
 	v6a := strings.Replace(sourceURI(210), "192.0.2.210", "[2001:db8::10]", 1)
@@ -30,8 +32,15 @@ func TestLiteralIPv6ExportsIgnoreDNSMetadataAndReuseProof(t *testing.T) {
 		if r.Code != 200 || r.Header().Get("X-Config-Count") != want {
 			t.Fatal(file, r.Code, r.Header())
 		}
-		if file == "raw.txt" && (!strings.Contains(r.Body.String(), v6a) || !strings.Contains(r.Body.String(), v6b) || strings.Contains(r.Body.String(), domain)) {
-			t.Fatal("IPv6 raw membership mismatch")
+		if file == "raw.txt" || file == "received.txt" {
+			want := map[string]bool{
+				string(expectedCountryExport(t, []byte(v6a), "🇩🇪 Germany")): true,
+				string(expectedCountryExport(t, []byte(v6b), "🇩🇪 Germany")): true,
+			}
+			lines := strings.Split(strings.TrimSuffix(r.Body.String(), "\n"), "\n")
+			if len(lines) != 2 || lines[0] == lines[1] || !want[lines[0]] || !want[lines[1]] {
+				t.Fatal("expected exactly the two country-labeled literal IPv6 inputs", file)
+			}
 		}
 	}
 	seen := map[string]bool{}

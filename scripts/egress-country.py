@@ -113,14 +113,14 @@ class Registry:
    except Exception:self.remote_retry=now+30
   return results
  def attach(self,rows,config=CONFIG):
+  observed=[r for r in rows if r.get('actual_ads') and all(r.get(k) for k in ('echo','tls','same_stream'))]
+  if not observed:return rows
   self.refresh(config);cache={}
-  for r in rows:
-   if r.get('actual_ads') and all(r.get(k) for k in ('echo','tls','same_stream')):
-    v=r.get('ip','')
-    if v not in cache:cache[v]=self.lookup(v)
+  for r in observed:
+   v=r.get('ip','')
+   if v not in cache:cache[v]=self.lookup(v)
   pending=[v for v,g in cache.items() if not g['country'] and g['status']!='invalid_source']
   if self.remote and pending:
    for v,f in self.remote_lookup(pending).items():cache[v]['providers'].append(f);cache[v]['at']=int(time.time()*1000);self.finish(cache[v])
-  for r in rows:
-   if r.get('actual_ads') and all(r.get(k) for k in ('echo','tls','same_stream')):r['geo']=cache[r.get('ip','')]
+  for r in observed:r['geo']=cache[r.get('ip','')]
   return rows

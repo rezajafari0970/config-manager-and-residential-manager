@@ -15,21 +15,11 @@ func scopedCPUPressure(prefix string, read func(string) ([]byte, error)) (float6
 	if prefix != "cge" && prefix != "cgt" {
 		return 0, false
 	}
-	data, err := read("/proc/self/cgroup")
-	if err != nil {
-		return 0, false
-	}
-	member := ""
-	for _, line := range strings.Split(string(data), "\n") {
-		if strings.HasPrefix(line, "0::/") {
-			member = filepath.Clean(strings.TrimPrefix(line, "0::"))
-			break
-		}
-	}
+	member := helperCgroup(read)
 	if member == "" {
 		return 0, false
 	}
-	data, err = read(filepath.Join("/sys/fs/cgroup", member, "cpu.pressure"))
+	data, err := read(filepath.Join(member, "cpu.pressure"))
 	if err != nil {
 		return 0, false
 	}
@@ -48,10 +38,24 @@ func scopedCPUPressure(prefix string, read func(string) ([]byte, error)) (float6
 	return max(value, cores), ok
 }
 
-func cpuSome(data []byte) (float64, bool) {
+func helperCgroup(read func(string) ([]byte, error)) string {
+	data, err := read("/proc/self/cgroup")
+	if err != nil {
+		return ""
+	}
+	for _, line := range strings.Split(string(data), "\n") {
+		if path, ok := strings.CutPrefix(line, "0::/"); ok && path != "" && path == filepath.Clean(path) && !strings.HasPrefix(path, "..") {
+			return filepath.Join("/sys/fs/cgroup", path)
+		}
+	}
+	return ""
+}
+
+func cpuSome(data []byte) (float64, bool) { return psiAverage(data, "some") }
+func psiAverage(data []byte, kind string) (float64, bool) {
 	for _, line := range strings.Split(string(data), "\n") {
 		fields := strings.Fields(line)
-		if len(fields) < 2 || fields[0] != "some" {
+		if len(fields) < 2 || fields[0] != kind {
 			continue
 		}
 		for _, field := range fields[1:] {

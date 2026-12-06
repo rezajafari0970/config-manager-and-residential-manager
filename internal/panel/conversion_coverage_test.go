@@ -32,6 +32,7 @@ func TestCoverageSeventeenInputsAndVerifiedExportsAgree(t *testing.T) {
 		if e = s.saveNetwork(ctx, c.Hash, networkclass.Result{Datacenter: "amazon", CDN: "none", Reason: "fixture", Checked: time.Now().UnixMilli(), Expires: time.Now().Add(time.Hour).UnixMilli()}); e != nil {
 			t.Fatal(e)
 		}
+		fixtureExit(t, s, c, "amazon")
 	}
 	app, _ := NewServer(s, "http://127.0.0.1:18191")
 	check := func(want int) {
@@ -63,7 +64,7 @@ func TestCoverageSeventeenInputsAndVerifiedExportsAgree(t *testing.T) {
 			t.Fatal(e)
 		}
 		for _, g := range out.Datacenters {
-			if g.ID == "amazon" && (g.Inventory != 17 || g.Raw != want || g.Ready != want || g.Coverage.Total != 17) {
+			if g.ID == "amazon" && (g.Inventory != want || g.Raw != want || g.Ready != want || g.Coverage.Total != want || g.HistoricalPending != 17-want) {
 				t.Fatalf("group count mismatch: %+v", g)
 			}
 		}
@@ -97,6 +98,7 @@ func TestMixedNativeNetworkIdentityCoverage(t *testing.T) {
 		if e = s.saveNetwork(ctx, c.Hash, networkclass.Result{Datacenter: "amazon", CDN: "none", Reason: "fixture", Checked: time.Now().UnixMilli(), Expires: time.Now().Add(time.Hour).UnixMilli()}); e != nil {
 			t.Fatal(e)
 		}
+		fixtureExit(t, s, c, "amazon")
 	}
 	app, _ := NewServer(s, "http://127.0.0.1:18191")
 	for _, scope := range [][2]string{{"datacenter", "amazon"}, {"address", "ipv6"}} {

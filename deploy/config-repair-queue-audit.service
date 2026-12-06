@@ -1,0 +1,17 @@
+[Unit]
+Description=Read-only Config Manager queue throughput audit
+After=config-repair.service
+ConditionPathExists=/etc/config-repair/panel.json
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /opt/config-repair/current/scripts/queue-performance-audit.py --config /etc/config-repair/panel.json --log /var/log/config-repair-queue-performance.jsonl
+Nice=15
+IOSchedulingClass=idle
+CPUQuota=15%
+MemoryMax=128M
+TimeoutStartSec=45s
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/var/log
+PrivateDevices=true

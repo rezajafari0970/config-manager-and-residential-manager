@@ -107,6 +107,7 @@ func TestUnifiedRetirementNeedsIndependentSpacedRoundsAndRecoveryClears(t *testi
 }
 func TestUnifiedResetIsOneTimeAndPreservesSourcePolicyAndExclusions(t *testing.T) {
 	s := testStore(t)
+	useHistoricalEgressMetricSchema(t, s)
 	ctx := context.Background()
 	newExportSource(t, s, "reset", sourceURI(733))
 	j, _ := s.ClaimEgress(ctx)

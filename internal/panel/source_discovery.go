@@ -80,7 +80,7 @@ func rememberHeldSource(ctx context.Context, tx *sql.Tx, r collect.Result, job c
     JOIN egress_jobs j ON j.hash=u.hash WHERE j.tested=0 AND j.first_completed=0 AND j.state!='DELETED'`, args...); err != nil {
 		return err
 	}
-	if err := rememberHeldSide(ctx, tx, records, stamp, args...); err != nil {
+	if err := rememberNetworkHeld(ctx, tx, records, args, stamp); err != nil {
 		return err
 	}
 	return rememberOrdinaryFirst(ctx, tx, records, args...)

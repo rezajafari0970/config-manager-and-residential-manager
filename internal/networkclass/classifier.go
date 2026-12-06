@@ -10,7 +10,6 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
-	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -22,17 +21,21 @@ type Group struct {
 	Name string `json:"name"`
 }
 
-var Datacenters = []Group{{"amazon", "Amazon AWS"}, {"hetzner", "Hetzner"}, {"digitalocean", "DigitalOcean"}, {"ovh", "OVHcloud"}, {"google", "Google Cloud"}, {"microsoft", "Microsoft Azure"}, {"oracle", "Oracle Cloud"}, {"vultr", "Vultr"}, {"linode", "Akamai Linode"}, {"scaleway", "Scaleway"}, {"unknown", "ناشناس"}}
-var CDNs = []Group{{"cloudflare", "Cloudflare"}, {"cloudfront", "Amazon CloudFront"}, {"fastly", "Fastly"}, {"bunny", "Bunny.net"}, {"arvan", "ArvanCloud"}, {"none", "Non-CDN — CDN شناخته‌شده یافت نشد"}, {"unknown", "CDN نامشخص"}}
-var providers = map[int]string{16509: "amazon", 14618: "amazon", 8987: "amazon", 24940: "hetzner", 213230: "hetzner", 212317: "hetzner", 215859: "hetzner", 14061: "digitalocean", 16276: "ovh", 396982: "google", 8075: "microsoft", 31898: "oracle", 20473: "vultr", 63949: "linode", 12876: "scaleway"}
+var Datacenters = []Group{{"amazon", "Amazon AWS"}, {"hetzner", "Hetzner"}, {"worldstream", "WorldStream B.V."}, {"greenhost", "Greenhost B.V."}, {"digitalocean", "DigitalOcean"}, {"ovh", "OVHcloud"}, {"google", "Google Cloud"}, {"microsoft", "Microsoft Azure"}, {"oracle", "Oracle Cloud"}, {"vultr", "Vultr"}, {"linode", "Akamai Linode"}, {"scaleway", "Scaleway"}, {"leaseweb", "Leaseweb"}, {"m247", "M247"}, {"gcore", "G-Core"}, {"contabo", "Contabo"}, {"kamatera", "Kamatera"}, {"upcloud", "UpCloud"}, {"datacamp", "Datacamp"}, {"hostinger", "Hostinger"}, {"alibaba", "Alibaba Cloud"}, {"ibm", "IBM Cloud"}, {"gthost", "GTHost"}, {"cherryservers", "Cherry Servers"}, {"h2nexus", "H2nexus Cloud"}, {"zenlayer", "Zenlayer"}, {"cloudflare-exit", "Cloudflare Exit"}, {"expresshost", "ExpressHost"}, {"shabalov", "SGP22 / Shabalov"}, {"clouvider", "Clouvider"}, {"tempest", "Tempest Hosting, LLC"}, {"lightnode", "Light Node Limited"}, {"pipenetworks", "Pipe Networks"}, {"servaone", "Serva One LTD"}, {"fdcservers", "FDCservers.net"}, {"colocatel", "ColocaTel Inc."}, {"unknown", "ناشناس"}}
+var CDNs = []Group{{"cloudflare", "Cloudflare"}, {"cloudfront", "Amazon CloudFront"}, {"fastly", "Fastly"}, {"bunny", "Bunny.net"}, {"arvan", "ArvanCloud"}, {"akamai", "Akamai CDN"}, {"none", "Non-CDN — CDN شناخته‌شده یافت نشد"}, {"unknown", "CDN نامشخص"}}
+var providers = map[int]string{49592: "pipenetworks", 209260: "servaone", 154177: "lightnode", 36231: "tempest", 63023: "gthost", 213896: "cherryservers", 16125: "cherryservers", 30058: "fdcservers", 213438: "colocatel", 215730: "h2nexus", 62610: "zenlayer", 16265: "leaseweb", 60781: "leaseweb", 9009: "m247", 199524: "gcore", 51167: "contabo", 36007: "kamatera", 202053: "upcloud", 212238: "datacamp", 47583: "hostinger", 45102: "alibaba", 36351: "ibm", 16509: "amazon", 14618: "amazon", 8987: "amazon", 24940: "hetzner", 49981: "worldstream", 47172: "greenhost", 213230: "hetzner", 212317: "hetzner", 215859: "hetzner", 14061: "digitalocean", 16276: "ovh", 396982: "google", 8075: "microsoft", 31898: "oracle", 20473: "vultr", 63949: "linode", 12876: "scaleway"}
 
 // Networks that may host CDN edges outside the five positive-match feeds.
 // They cannot be positively labeled Non-CDN just because a feed did not match.
 var cdnASNs = map[int]bool{13335: true, 54113: true, 20940: true, 16625: true, 199524: true, 202306: true, 205718: true, 203020: true, 60068: true, 209242: true}
 
 func ValidGroup(axis, id string) bool {
+	// Unknown datacenter is a separate category; CDN diagnostic states stay hidden.
+	if axis == "cdn" && (id == "unknown" || id == "none") {
+		return false
+	}
 	if axis == "address" {
-		return id == IPv6.ID
+		return id == IPv6.ID || id == "ipv6-exit"
 	}
 	list := Datacenters
 	if axis == "cdn" {
@@ -57,10 +60,14 @@ type Result struct {
 	Expires    int64      `json:"expires"`
 }
 type Evidence struct {
-	IP     string `json:"ip"`
-	Prefix string `json:"prefix,omitempty"`
-	ASNs   []int  `json:"asns,omitempty"`
-	CDN    string `json:"cdn,omitempty"`
+	IP            string `json:"ip"`
+	Prefix        string `json:"prefix,omitempty"`
+	ASNs          []int  `json:"asns,omitempty"`
+	CDN           string `json:"cdn,omitempty"`
+	CDNPrefix     string `json:"cdn_prefix,omitempty"`
+	CanonicalZone string `json:"canonical_zone,omitempty"`
+	BGPMatch      string `json:"bgp_match,omitempty"`
+	InventoryKey  string `json:"inventory_key,omitempty"`
 }
 type Record struct {
 	Data    json.RawMessage `json:"data"`
@@ -75,11 +82,14 @@ type Resolver interface {
 	LookupNetIP(context.Context, string, string) ([]netip.Addr, error)
 }
 type Classifier struct {
-	Cache    Cache
-	HTTP     *http.Client
-	Resolver Resolver
-	mu       sync.Mutex
-	memory   map[string]Record
+	Cache       Cache
+	HTTP        *http.Client
+	Resolver    Resolver
+	mu          sync.Mutex
+	memory      map[string]Record
+	previous    map[string]Record
+	pending     map[string]*pendingLookup
+	prefixCache sync.Map
 }
 
 func New(cache Cache) *Classifier {
@@ -88,30 +98,7 @@ func New(cache Cache) *Classifier {
 			return errors.New("untrusted redirect")
 		}
 		return nil
-	}}, Resolver: net.DefaultResolver, memory: map[string]Record{}}
-}
-func (c *Classifier) get(ctx context.Context, key string) Record {
-	c.mu.Lock()
-	r, ok := c.memory[key]
-	c.mu.Unlock()
-	if ok {
-		return r
-	}
-	if c.Cache != nil {
-		r, _ = c.Cache.Get(ctx, key)
-	}
-	return r
-}
-func (c *Classifier) put(ctx context.Context, key string, r Record) {
-	c.mu.Lock()
-	if len(c.memory) >= 4096 {
-		c.memory = map[string]Record{}
-	}
-	c.memory[key] = r
-	c.mu.Unlock()
-	if c.Cache != nil {
-		_ = c.Cache.Put(ctx, key, r)
-	}
+	}}, Resolver: net.DefaultResolver, memory: map[string]Record{}, pending: map[string]*pendingLookup{}}
 }
 func (c *Classifier) fetch(ctx context.Context, url string) ([]byte, error) {
 	req, e := http.NewRequestWithContext(ctx, "GET", url, nil)
@@ -148,10 +135,27 @@ var Feeds = []Feed{
 	{"arvan", []string{"https://www.arvancloud.ir/fa/ips.txt"}, "text"},
 }
 
-var CloudFeeds = []Feed{{"google-cloud", []string{"https://www.gstatic.com/ipranges/cloud.json"}, "google"}}
+var CloudFeeds = []Feed{{"cloudflare-egress", []string{"https://api.cloudflare.com/local-ip-ranges.csv"}, "cloudflare-egress"}, {"google-cloud", []string{"https://www.gstatic.com/ipranges/cloud.json"}, "google"}, {"worldstream-bgp", []string{"https://stat.ripe.net/data/announced-prefixes/data.json?resource=AS49981"}, "worldstream-bgp"}, {"greenhost-bgp", []string{"https://stat.ripe.net/data/announced-prefixes/data.json?resource=AS47172"}, "greenhost-bgp"}}
 
-func AllFeeds() []Feed { return append(append([]Feed{}, Feeds...), CloudFeeds...) }
+var additionalBGP = map[int]bool{49592: true, 209260: true, 154177: true, 36231: true, 24940: true, 16276: true, 16509: true, 197574: true, 218568: true, 62240: true, 63023: true, 213896: true, 16125: true, 30058: true, 213438: true, 215730: true, 62610: true, 16265: true, 60781: true, 9009: true, 199524: true, 51167: true, 36007: true, 202053: true, 212238: true, 47583: true, 45102: true, 36351: true}
+
+func AllFeeds() []Feed {
+	out := append(append([]Feed{}, Feeds...), CloudFeeds...)
+	for a := range additionalBGP {
+		id := strconv.Itoa(a)
+		out = append(out, Feed{"asn-bgp-" + id, []string{"https://stat.ripe.net/data/announced-prefixes/data.json?resource=AS" + id}, "asn-bgp-" + id})
+	}
+	return out
+}
+
 func ParseFeed(format string, b []byte) ([]string, error) {
+	if asn := bgpFormatASN(format); asn != "" {
+		prefixes, _, err := currentAnnouncements(asn, b)
+		return prefixes, err
+	}
+	if format == "cloudflare-egress" {
+		return cloudflareEgressRanges(b)
+	}
 	var values []string
 	switch format {
 	case "text":
@@ -167,6 +171,24 @@ func ParseFeed(format string, b []byte) ([]string, error) {
 		}
 		if e := json.Unmarshal(b, &v); e != nil {
 			return nil, e
+		}
+		// A truncated API response containing only one address family must
+		// never replace the last-good Fastly snapshot. Both families are
+		// required for complete dual-stack edge classification.
+		if len(v.V4) == 0 || len(v.V6) == 0 {
+			return nil, errors.New("incomplete fastly dual-stack feed")
+		}
+		for _, prefix := range v.V4 {
+			p, e := netip.ParsePrefix(prefix)
+			if e != nil || !p.Addr().Is4() {
+				return nil, errors.New("invalid fastly IPv4 prefix")
+			}
+		}
+		for _, prefix := range v.V6 {
+			p, e := netip.ParsePrefix(prefix)
+			if e != nil || !p.Addr().Is6() {
+				return nil, errors.New("invalid fastly IPv6 prefix")
+			}
 		}
 		values = append(v.V4, v.V6...)
 	case "google":
@@ -194,29 +216,49 @@ func ParseFeed(format string, b []byte) ([]string, error) {
 		var v struct {
 			V4 []struct {
 				Prefix  string `json:"ip_prefix"`
+				Region  string `json:"region"`
 				Service string `json:"service"`
 			} `json:"prefixes"`
 			V6 []struct {
 				Prefix  string `json:"ipv6_prefix"`
+				Region  string `json:"region"`
 				Service string `json:"service"`
 			} `json:"ipv6_prefixes"`
 		}
-		if e := json.Unmarshal(b, &v); e != nil {
-			return nil, e
+		if err := json.Unmarshal(b, &v); err != nil {
+			return nil, err
 		}
+		// AWS identifies viewer edges by both the global region and service.
+		// Regional edge caches and origin-facing ranges cannot prove ingress.
 		for _, p := range v.V4 {
-			if p.Service == "CLOUDFRONT" {
+			if p.Service == "CLOUDFRONT" && p.Region == "GLOBAL" {
+				route, err := netip.ParsePrefix(p.Prefix)
+				if err != nil || !route.Addr().Is4() {
+					return nil, errors.New("invalid CloudFront IPv4 prefix")
+				}
 				values = append(values, p.Prefix)
 			}
 		}
+		v4 := len(values)
 		for _, p := range v.V6 {
-			if p.Service == "CLOUDFRONT" {
+			if p.Service == "CLOUDFRONT" && p.Region == "GLOBAL" {
+				route, err := netip.ParsePrefix(p.Prefix)
+				if err != nil || !route.Addr().Is6() || route.Addr().Is4In6() {
+					return nil, errors.New("invalid CloudFront IPv6 prefix")
+				}
 				values = append(values, p.Prefix)
 			}
+		}
+		if v4 == 0 || len(values) == v4 {
+			return nil, errors.New("incomplete CloudFront edge inventory")
 		}
 	default:
 		return nil, errors.New("unknown feed driver")
 	}
+	return normalizedPrefixes(values)
+}
+
+func normalizedPrefixes(values []string) ([]string, error) {
 	if len(values) == 0 || len(values) > 100000 {
 		return nil, errors.New("empty or oversized feed")
 	}
@@ -252,6 +294,7 @@ func (c *Classifier) Refresh(ctx context.Context) {
 			continue
 		}
 		values := []string{}
+		deadline := now.Add(24 * time.Hour)
 		ok := true
 		for _, url := range f.URLs {
 			b, e := c.fetch(ctx, url)
@@ -259,7 +302,24 @@ func (c *Classifier) Refresh(ctx context.Context) {
 				ok = false
 				break
 			}
-			v, e := ParseFeed(f.Format, b)
+			var v []string
+			if asn := bgpFormatASN(f.Format); asn != "" {
+				var observed time.Time
+				v, observed, e = currentAnnouncements(asn, b)
+				// Replaying an old RIS snapshot must never renew its proof.
+				deadline = observed.Add(24 * time.Hour)
+				if e == nil && len(v) == 0 {
+					if hour := now.Add(time.Hour); hour.Before(deadline) {
+						deadline = hour
+					}
+				}
+				if !deadline.After(now) || observed.After(now.Add(5*time.Minute)) {
+					ok = false
+					break
+				}
+			} else {
+				v, e = ParseFeed(f.Format, b)
+			}
 			if e != nil {
 				ok = false
 				break
@@ -269,229 +329,36 @@ func (c *Classifier) Refresh(ctx context.Context) {
 		r.Refresh = now.Add(5 * time.Minute).UnixMilli()
 		if ok {
 			r.Data, _ = json.Marshal(values)
-			r.Expires = now.Add(24 * time.Hour).UnixMilli()
-			r.Refresh = now.Add(6 * time.Hour).UnixMilli()
+			r.Expires = deadline.UnixMilli()
+			r.Refresh = min(now.Add(6*time.Hour).UnixMilli(), deadline.UnixMilli())
 		}
 		c.put(ctx, key, r)
 	}
 }
+
+var excludedPublicPrefixes = []netip.Prefix{
+	netip.MustParsePrefix("100.64.0.0/10"),
+	netip.MustParsePrefix("192.0.0.0/24"),
+	netip.MustParsePrefix("192.0.2.0/24"),
+	netip.MustParsePrefix("198.18.0.0/15"),
+	netip.MustParsePrefix("198.51.100.0/24"),
+	netip.MustParsePrefix("203.0.113.0/24"),
+	netip.MustParsePrefix("240.0.0.0/4"),
+	netip.MustParsePrefix("2001:db8::/32"),
+	netip.MustParsePrefix("2001::/32"),
+	netip.MustParsePrefix("2002::/16"),
+	netip.MustParsePrefix("64:ff9b::/96"),
+}
+
 func Public(ip netip.Addr) bool {
 	ip = ip.Unmap()
-	if !ip.IsGlobalUnicast() || ip.IsPrivate() || ip.IsLoopback() || ip.IsLinkLocalUnicast() {
+	if !ip.IsGlobalUnicast() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.Zone() != "" {
 		return false
 	}
-	for _, s := range []string{"100.64.0.0/10", "192.0.0.0/24", "192.0.2.0/24", "198.18.0.0/15", "198.51.100.0/24", "203.0.113.0/24", "240.0.0.0/4", "2001:db8::/32", "2001::/32", "2002::/16", "64:ff9b::/96"} {
-		if netip.MustParsePrefix(s).Contains(ip) {
+	for _, prefix := range excludedPublicPrefixes {
+		if prefix.Contains(ip) {
 			return false
 		}
 	}
 	return true
-}
-func (c *Classifier) addresses(ctx context.Context, host string) ([]netip.Addr, int64, error) {
-	if ip, e := netip.ParseAddr(host); e == nil {
-		return []netip.Addr{ip.Unmap()}, time.Now().Add(time.Hour).UnixMilli(), nil
-	}
-	key := "dns/" + host
-	r := c.get(ctx, key)
-	now := time.Now()
-	if r.Expires > now.UnixMilli() {
-		var ips []netip.Addr
-		if json.Unmarshal(r.Data, &ips) == nil && len(ips) > 0 {
-			return ips, r.Expires, nil
-		}
-		return nil, 0, errors.New("DNS unavailable")
-	}
-	sub, cancel := context.WithTimeout(ctx, 3*time.Second)
-	defer cancel()
-	ips, e := c.Resolver.LookupNetIP(sub, "ip", host)
-	ttl := 5 * time.Minute
-	if e != nil || len(ips) == 0 || len(ips) > 32 {
-		ips = nil
-		ttl = 30 * time.Second
-		e = errors.New("DNS unavailable")
-	}
-	r.Data, _ = json.Marshal(ips)
-	r.Expires = now.Add(ttl).UnixMilli()
-	c.put(ctx, key, r)
-	return ips, r.Expires, e
-}
-func (c *Classifier) asn(ctx context.Context, ip netip.Addr) (Evidence, int64, error) {
-	key := "asn/" + ip.String()
-	r := c.get(ctx, key)
-	now := time.Now()
-	if r.Expires <= now.UnixMilli() {
-		b, e := c.fetch(ctx, "https://stat.ripe.net/data/network-info/data.json?resource="+ip.String())
-		var body struct {
-			Status string `json:"status"`
-			Data   struct {
-				ASNs   []string `json:"asns"`
-				Prefix string   `json:"prefix"`
-			} `json:"data"`
-		}
-		ev := Evidence{IP: ip.String()}
-		ok := e == nil && json.Unmarshal(b, &body) == nil && body.Status == "ok"
-		p, err := netip.ParsePrefix(body.Data.Prefix)
-		ok = ok && err == nil && p.Contains(ip) && len(body.Data.ASNs) > 0 && len(body.Data.ASNs) <= 16
-		if ok {
-			ev.Prefix = p.String()
-			for _, a := range body.Data.ASNs {
-				n, e := strconv.Atoi(a)
-				if e != nil || n < 1 {
-					ok = false
-					break
-				}
-				ev.ASNs = append(ev.ASNs, n)
-			}
-		}
-		ttl := time.Minute
-		if ok {
-			ttl = 6 * time.Hour
-			r.Data, _ = json.Marshal(ev)
-		} else {
-			r.Data = nil
-		}
-		r.Expires = now.Add(ttl).UnixMilli()
-		c.put(ctx, key, r)
-	}
-	var ev Evidence
-	if json.Unmarshal(r.Data, &ev) != nil || len(ev.ASNs) == 0 {
-		return ev, r.Expires, errors.New("ASN unavailable")
-	}
-	return ev, r.Expires, nil
-}
-func (c *Classifier) Classify(ctx context.Context, raw []byte) Result {
-	now := time.Now()
-	r := Result{Datacenter: "unknown", CDN: "unknown", Reason: "endpoint_unresolved", Checked: now.UnixMilli(), Expires: now.Add(time.Minute).UnixMilli(), Evidence: []Evidence{}}
-	hosts, e := Endpoints(raw)
-	if e != nil {
-		return r
-	}
-	r.Expires = now.Add(time.Hour).UnixMilli()
-	allFeeds := true
-	prefixes := map[string][]netip.Prefix{}
-	for _, f := range Feeds {
-		rec := c.get(ctx, "feed/"+f.ID)
-		if rec.Expires <= now.UnixMilli() {
-			allFeeds = false
-			continue
-		}
-		r.Expires = min(r.Expires, rec.Expires)
-		var vals []string
-		if json.Unmarshal(rec.Data, &vals) != nil || len(vals) == 0 {
-			allFeeds = false
-			continue
-		}
-		for _, v := range vals {
-			p, e := netip.ParsePrefix(v)
-			if e == nil {
-				prefixes[f.ID] = append(prefixes[f.ID], p)
-			}
-		}
-	}
-	dc, cdn := "", ""
-	seen := map[netip.Addr]bool{}
-	for _, host := range hosts {
-		ips, until, err := c.addresses(ctx, host)
-		if err != nil {
-			r.Reason = "dns_unresolved"
-			r.Expires = now.Add(time.Minute).UnixMilli()
-			return r
-		}
-		r.Expires = min(r.Expires, until)
-		for _, ip := range ips {
-			ip = ip.Unmap()
-			if seen[ip] {
-				continue
-			}
-			seen[ip] = true
-			if !Public(ip) || len(seen) > 64 {
-				r.Reason = "nonpublic_or_complex_endpoint"
-				return r
-			}
-			edge := ""
-			for id, ps := range prefixes {
-				for _, p := range ps {
-					if p.Contains(ip) {
-						if edge != "" && edge != id {
-							r.Reason = "conflicting_cdn_evidence"
-							return r
-						}
-						edge = id
-						break
-					}
-				}
-			}
-			ev := Evidence{IP: ip.String(), CDN: edge}
-			d, n := "unknown", "unknown"
-			if edge != "" {
-				n = edge
-			} else {
-				v, expiry, err := c.asn(ctx, ip)
-				r.Expires = min(r.Expires, expiry)
-				if err == nil {
-					ev = v
-					d = ""
-					possibleCDN := false
-					for _, a := range ev.ASNs {
-						provider := providers[a]
-						if a == 396982 || a == 19527 || a == 139070 || a == 15169 {
-							provider = ""
-							rec := c.get(ctx, "feed/google-cloud")
-							if rec.Expires > now.UnixMilli() {
-								var ps []string
-								if json.Unmarshal(rec.Data, &ps) == nil {
-									for _, v := range ps {
-										p, err := netip.ParsePrefix(v)
-										if err == nil && p.Contains(ip) {
-											provider = "google"
-											r.Expires = min(r.Expires, rec.Expires)
-											break
-										}
-									}
-								}
-							}
-						}
-						if provider == "" {
-							provider = "unknown"
-						}
-						if d == "" {
-							d = provider
-						} else if d != provider {
-							d = "unknown"
-						}
-						possibleCDN = possibleCDN || cdnASNs[a]
-					}
-					if !allFeeds || possibleCDN {
-						d = "unknown"
-					}
-					if allFeeds && d != "unknown" && !possibleCDN {
-						n = "none"
-					}
-				}
-			}
-			r.Evidence = append(r.Evidence, ev)
-			if dc == "" {
-				dc = d
-			} else if dc != d {
-				dc = "unknown"
-			}
-			if cdn == "" {
-				cdn = n
-			} else if cdn != n {
-				cdn = "unknown"
-			}
-		}
-	}
-	if len(seen) == 0 {
-		return r
-	}
-	r.Datacenter = dc
-	r.CDN = cdn
-	r.Reason = "entry_network_snapshot"
-	if cdn != "none" && cdn != "unknown" {
-		r.Datacenter = "unknown"
-		r.Reason = "cdn_origin_hidden"
-	}
-	sort.Slice(r.Evidence, func(i, j int) bool { return r.Evidence[i].IP < r.Evidence[j].IP })
-	return r
 }

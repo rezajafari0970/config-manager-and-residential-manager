@@ -53,9 +53,9 @@ func TestHistoricalOrdinaryReceiptRestoresCoverageOnly(t *testing.T) {
 			case "wrong-core":
 				exec(`UPDATE conversion_receipts SET metadata=json_set(metadata,'$.core_sha256','wrong')`)
 			case "payload-incomplete":
-				exec(`UPDATE conversion_receipts SET metadata=json_remove(metadata,'$.checks.payload_recheck')`)
+				exec(`UPDATE conversion_receipts SET metadata=json_remove(metadata,'$.checks.minimal_upload')`)
 			case "missing-checks":
-				exec(`UPDATE conversion_receipts SET metadata=json_remove(metadata,'$.checks.https')`)
+				exec(`UPDATE conversion_receipts SET metadata=json_remove(metadata,'$.checks.target_core')`)
 			case "invalid-json":
 				exec(`UPDATE conversion_receipts SET metadata='{'`)
 			case "unmatched-owner":

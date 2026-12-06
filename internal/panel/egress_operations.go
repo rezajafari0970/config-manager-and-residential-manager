@@ -2,6 +2,7 @@ package panel
 
 import (
 	"context"
+	"errors"
 )
 
 // Operational counters are committed with the work they describe. Rolling
@@ -55,8 +56,24 @@ type egressMetrics struct {
 
 func egressMetricState(ctx context.Context, q databaseQuery) (egressMetrics, error) {
 	var m egressMetrics
-	err := q.QueryRowContext(ctx, "SELECT since,baseline_inputs,registered,completed,first_assessments,definitive,lease_recoveries,unhealthy_deleted FROM egress_metrics WHERE id=1").Scan(&m.Since, &m.BaselineInputs, &m.Registered, &m.Completed, &m.FirstAssessments, &m.Definitive, &m.LeaseRecoveries, &m.UnhealthyDeleted)
-	return m, err
+	err := q.QueryRowContext(ctx, `
+ SELECT since,baseline_inputs,registered,completed,first_assessments,definitive,lease_recoveries,unhealthy_deleted
+ FROM egress_metrics WHERE id=1
+ AND typeof(since)='integer' AND typeof(baseline_inputs)='integer'
+ AND typeof(registered)='integer' AND typeof(completed)='integer'
+ AND typeof(first_assessments)='integer' AND typeof(definitive)='integer'
+ AND typeof(lease_recoveries)='integer' AND typeof(unhealthy_deleted)='integer'`).Scan(
+		&m.Since, &m.BaselineInputs, &m.Registered, &m.Completed, &m.FirstAssessments,
+		&m.Definitive, &m.LeaseRecoveries, &m.UnhealthyDeleted)
+	if err != nil {
+		return egressMetrics{}, err
+	}
+	if m.Since <= 0 || m.BaselineInputs < 0 || m.Registered < 0 || m.Completed < 0 ||
+		m.FirstAssessments < 0 || m.FirstAssessments > m.Completed || m.Definitive < 0 ||
+		m.Definitive > m.Completed || m.LeaseRecoveries < 0 || m.UnhealthyDeleted < 0 {
+		return egressMetrics{}, errors.New("inconsistent Residential metric history")
+	}
+	return m, nil
 }
 
 // A complete healthy Ads exchange already checks Iran in both variants.

@@ -39,4 +39,39 @@ class Providers(unittest.TestCase):
   with patch.object(g.urllib.request,'build_opener',side_effect=TimeoutError()) as request:
    self.assertEqual(r.remote_lookup(['8.8.8.8']),{});self.assertEqual(r.remote_lookup(['8.8.8.8']),{});self.assertEqual(request.call_count,1)
   self.assertGreater(r.remote_retry,time.monotonic())
+class ExportRegistry(unittest.TestCase):
+ def test_private_inputs_stay_private_and_failed_generation_preserves_registry(self):
+  import hashlib, os, stat
+  publisher=load('export_country_publish_test','export_country_publish.py')
+  with tempfile.TemporaryDirectory() as work:
+   root=pathlib.Path(work);source=root/'private';source.mkdir(mode=0o700);config=root/'registry';output=root/'exports'
+   def entry(lineage,content):
+    digest=hashlib.sha256(content).hexdigest()
+    prefix='dbip-2026-11-' if lineage=='dbip' else 'iplocate-'
+    path=source/(prefix+digest[:16]+'.sqlite')
+    path.write_bytes(content);path.chmod(0o600)
+    return dict(name='dbip-country-lite' if lineage=='dbip' else 'iplocate-country',lineage=lineage,driver='sqlite-ranges',path=str(path),released_at=1,sha256=digest,private='not-for-export')
+   first=entry('dbip',b'public data A');second=entry('iplocate',b'public data B')
+   def save(rows):config.write_text(json.dumps(dict(version='ads-country.v2',providers=rows)));config.chmod(0o600)
+   save([first,second]);publisher.publish(source,config,output)
+   manifest=output/'manifest.json';old=manifest.read_bytes();self.assertNotIn(b'private',old)
+   for row in json.loads(old)['providers']:
+    self.assertEqual(set(row),{'lineage','file','sha256','released_at'})
+    self.assertEqual(stat.S_IMODE((output/row['file']).stat().st_mode),0o444)
+   self.assertEqual(stat.S_IMODE(pathlib.Path(first['path']).stat().st_mode),0o600)
+   self.assertEqual(stat.S_IMODE(source.stat().st_mode),0o700)
+   publisher.publish(source,config,output);self.assertEqual(manifest.read_bytes(),old)
+   new=entry('dbip',b'new dbip');new_path=pathlib.Path(new['path']);new_path.write_bytes(b'wrong')
+   save([new,second])
+   with self.assertRaisesRegex(ValueError,'checksum'):publisher.publish(source,config,output)
+   self.assertEqual(manifest.read_bytes(),old)
+   new_path.unlink();new_path.symlink_to(first['path'])
+   with self.assertRaises(OSError):publisher.publish(source,config,output)
+   self.assertEqual(manifest.read_bytes(),old)
+   new_path.unlink();new_path.write_bytes(b'new dbip');new_path.chmod(0o600)
+   previous=output/json.loads(old)['providers'][0]['file'];os.utime(previous,(1,1))
+   publisher.publish(source,config,output);self.assertNotEqual(manifest.read_bytes(),old)
+   self.assertTrue(previous.exists())
+   self.assertFalse(any(p.name.startswith(('.geo-', '.manifest-')) for p in output.iterdir()))
+
 if __name__=='__main__':unittest.main()

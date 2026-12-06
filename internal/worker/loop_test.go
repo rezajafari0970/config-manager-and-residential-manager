@@ -47,3 +47,51 @@ func TestIdleSlotDoesNotHotPoll(t *testing.T) {
 		t.Fatal("unbounded idle polling", calls)
 	}
 }
+
+func TestSlotImmediatelyDrainsSuccessfulJobs(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	var first, second time.Time
+	claims := 0
+	q := queueFunc(func(context.Context) (*probe.Job, error) {
+		claims++
+		if claims == 1 {
+			first = time.Now()
+		} else if claims == 2 {
+			second = time.Now()
+		}
+		return &probe.Job{Hash: "fixture"}, nil
+	})
+	RunSlot(ctx, q, func(_ context.Context, _ int, _ probe.Job) {
+		if claims == 2 {
+			cancel()
+		}
+	}, 1, 150*time.Millisecond, 300*time.Millisecond)
+	if claims != 2 || second.Sub(first) >= 100*time.Millisecond {
+		t.Fatalf("successful job added an idle poll delay: claims=%d delay=%v", claims, second.Sub(first))
+	}
+}
+
+type retryQueue struct {
+	calls int
+	at    []time.Time
+}
+
+func (q *retryQueue) Claim(context.Context) (*probe.Job, error) {
+	q.calls++
+	q.at = append(q.at, time.Now())
+	if q.calls <= 3 {
+		return nil, nil
+	}
+	return &probe.Job{Hash: "fixture"}, nil
+}
+func (q *retryQueue) RetryAfter() time.Duration { return time.Millisecond }
+func TestResourceDenialDoesNotExponentiallyDelaySlot(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	q := &retryQueue{}
+	RunSlot(ctx, q, func(context.Context, int, probe.Job) { cancel() }, 1, time.Millisecond, 250*time.Millisecond)
+	if q.calls != 4 || q.at[3].Sub(q.at[0]) > 50*time.Millisecond {
+		t.Fatalf("denied resource backoff delayed live queue: calls=%d span=%v", q.calls, q.at[3].Sub(q.at[0]))
+	}
+}

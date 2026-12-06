@@ -1,0 +1,12 @@
+[Unit]
+Description=Every-five-minute queue throughput audit
+
+[Timer]
+OnBootSec=5min
+OnUnitActiveSec=5min
+RandomizedDelaySec=20s
+Persistent=false
+Unit=config-repair-queue-audit.service
+
+[Install]
+WantedBy=timers.target

@@ -3,13 +3,15 @@
 import argparse,base64,hashlib,json,os,pathlib,secrets,subprocess,tempfile,time,urllib.request,urllib.parse
 ROOT=pathlib.Path(__file__).resolve().parents[1]
 ORIGIN='http://127.0.0.1:18194'
-def get(url,production=False):
+def get(url,production=False,with_headers=False):
  headers={}
  if production:
   config=json.loads(pathlib.Path('/etc/config-repair/panel.json').read_text())
   headers['Host']=urllib.parse.urlsplit(config['public_origin']).netloc
  req=urllib.request.Request(url,headers=headers)
- with urllib.request.urlopen(req,timeout=20) as f:return f.read()
+ with urllib.request.urlopen(req,timeout=20) as f:
+  body=f.read()
+  return (body,f.headers) if with_headers else body
 def main():
  a=argparse.ArgumentParser();a.add_argument('--live-canary',type=int,default=0);args=a.parse_args();receipt={'android':'not_run'}
  if os.geteuid()!=0:raise SystemExit('root required for sandbox integration')
@@ -35,8 +37,8 @@ def main():
    for item in picked:
     if n>=args.live_canary:break
     try:
-     raw=get('http://127.0.0.1:18191/output/raw/'+item['id'],True)
-     if len(raw)>2*1024*1024 or hashlib.sha256(raw).hexdigest()!=item['hash']:continue
+     raw,headers=get('http://127.0.0.1:18191/output/raw/'+item['id'],True,with_headers=True)
+     if len(raw)>2*1024*1024 or headers.get('X-Raw-SHA256')!=item['hash'] or hashlib.sha256(raw).hexdigest()!=headers.get('X-Content-SHA256'):continue
      samples.append(raw);n+=1
     except OSError:continue
    receipt['live_samples']=n
@@ -66,7 +68,8 @@ def main():
     assert killed and max_active<=3 and any(r.get('engine')=='sing-box' and r['tested']>0 for r in rows)
     assert any(r['core']=='passed' and not r['available'] and r['connection']!='passed' for r in rows)
     assert not any(r['available'] and r['connection']!='passed' for r in rows)
-    assert len(lines)==len(set(lines)) and all(c['remarks']=='@shenvpn' and len(c['outbounds'])>=4 for c in configs)
+    names={r['export_name'] for r in rows if r['available']}
+    assert len(lines)==len(set(lines)) and all(c['remarks'] in names and len(c['outbounds'])>=4 for c in configs)
     receipt.update(passed=True,total=len(rows),completed=completed,core_passed=sum(r['core']=='passed' for r in rows),connected=sum(r['connection']=='passed' for r in rows),jsonl_configs=len(lines),max_active=max_active,sigkill_recovered=True,codes={c:sum(r['code']==c for r in rows) for c in sorted({r['code'] for r in rows})})
    finally:
     for process in [worker,panel]:

@@ -9,8 +9,13 @@ def module(name,file):
  spec=importlib.util.spec_from_file_location(name,HERE/file);m=importlib.util.module_from_spec(spec);spec.loader.exec_module(m);return m
 lab=module('egress_lab','live-probe.py');scope=module('egress_scope','egress-preflight.py');country=module('egress_country','egress-country.py');sessions=module('egress_sessions','egress-session.py');scheduling=module('egress_scheduling','egress-scheduling.py')
 exit_network=module('egress_network','egress-network.py')
-CORES=[('xray-26.11.9','/opt/config-repair/core-26.11.9/xray','e87bce586acdb9136aa5b1f1d9c8db9f1ea1d145b6d86368c7f6f662f9f6a66d'),('xray-26.10.31','/opt/config-repair/core-26.10.31/xray','cc4b84d3069569f297a61f04b914f2bb37e9d202fd7b84cb50def1fc30fd40e1'),('xray-26.7.28','/opt/config-repair/core-26.7.28/xray','64d46afb80adea1bf97a0d467e83f4a9ac1ebd0995891e84bca3f1a1d1affb1d'),('xray-26.5.9','/opt/config-repair/core-26.5.9/xray','b2c525e082cf2fef460499c88838d355f0b9bfb5a00bdb3eaa99b6af63825006')]
-NATIVE=('sing-box-1.14.4','/opt/config-repair/sing-box-1.14.4/sing-box','1264361b5f8868c8768f7555d3e77e20118bf503c41ac08bb290a0d99056aa3a')
+engines=module('egress_engines','egress-engines.py')
+ENGINES=engines.builtin_engines(lab,scope)
+core_order=engines.xray_candidates
+def required_engine(name):
+ if not isinstance(name,str) or name not in ENGINES:
+  raise ValueError('driver_unavailable')
+ return ENGINES[name]
 def cleanup(prefix,slot=None,run=None):
  # Reuse only the shared sandbox's resource deletion mechanics, with a new
  # disjoint ownership regex. Never delete another pipeline's namespaces.
@@ -38,16 +43,9 @@ class EgressBox(lab.Sandbox):
   if key==getattr(self,'policy_key',None):return
   self.policy_key=None
   super().policy(resolved);self.policy_key=key
-class NativeBox(EgressBox):
- def core_mounts(self):
-  out=['--ro-bind','/lib64/ld-linux-x86-64.so.2','/lib64/ld-linux-x86-64.so.2']
-  for name in ('libdl.so.2','libpthread.so.0','libc.so.6'):out+=['--ro-bind','/usr/lib/x86_64-linux-gnu/'+name,'/lib/x86_64-linux-gnu/'+name]
-  return out
- def core_command(self,test):return ['/xray','check' if test else 'run','-c','/config.json']
 class SessionBox(EgressBox):
- driver='xray'
- def core_mounts(self):return NativeBox.core_mounts(self) if self.driver!='xray' else []
- def core_command(self,test):return NativeBox.core_command(self,test) if self.driver!='xray' else lab.Sandbox.core_command(self,test)
+ def core_mounts(self):return self.engine.mounts(self)
+ def core_command(self,test):return self.engine.command(self,test)
 class ResourcePool:
  def __init__(self,args):
   self.args=args;self.box=None;self.pins={};self.geo=country.Registry()
@@ -65,12 +63,13 @@ class ResourcePool:
    self.pins[path]=key
  @contextlib.contextmanager
  def lease(self,path,driver):
+  engine=required_engine(driver)
   try:
    if self.box is None:
     box=SessionBox(path,self.args.run_id,8192+self.args.slot,prefix=self.args.prefix)
-    box.__enter__();self.box=box
+    box.engine=engine;box.__enter__();self.box=box
    box=self.box
-   box.stop();box.policy({});box.core=pathlib.Path(path).resolve();box.driver=driver
+   box.stop();box.policy({});box.core=pathlib.Path(path).resolve();box.engine=engine
    try:
     yield box
    finally:
@@ -87,33 +86,7 @@ class ResourcePool:
    finally:cleanup(self.args.prefix,self.args.slot,self.args.run_id)
    raise
 def runtime(config,driver):
- if driver=='xray':
-  return scope.runtime(config,lab)
- listeners=config.get('inbounds',[])
- if not all(isinstance(x,dict) for x in listeners):raise ValueError('native_probe_listener_missing')
- if not any(x.get('type')=='socks' and x.get('listen')=='127.0.0.1' and x.get('listen_port')==10808 for x in listeners):
-  raise ValueError('native_probe_listener_missing')
- if any(x.get('listen')!='127.0.0.1' for x in listeners):
-  raise ValueError('nonloopback_listener_not_qualified')
- return lab.native_endpoints(config),config
-
-def core_order(plan):
- # Known capability dispatch, not a network-failure guess or a TLS downgrade.
- # These exact public plaintext VLESS inputs are prohibited on the newer cores.
- try:
-  cfg=json.loads(base64.b64decode(plan['variants'][0]['config'],validate=True))
-  for ob in cfg.get('outbounds',[]):
-   if ob.get('protocol')!='vless' or ob.get('streamSettings',{}).get('security','none') not in ('','none'):continue
-   settings=ob.get('settings',{})
-   servers=settings.get('vnext',[])
-   if settings.get('address'):servers=[dict(address=settings['address'],users=[settings])]
-   for server in servers:
-    try:public=ipaddress.ip_address(server.get('address','')).is_global
-    except ValueError:public=bool(server.get('address')) and server['address'].lower() not in ('localhost',) and not server['address'].lower().endswith(('.localhost','.local'))
-    if public and all(u.get('encryption','none') in ('','none') for u in server.get('users',[])):
-     return [CORES[-1]]+CORES[:-1]
- except (ValueError,KeyError,TypeError):pass
- return CORES
+ return required_engine(driver).runtime(config)
 
 def private_sources(samples,key):
  for row in samples:
@@ -184,28 +157,51 @@ def cached_delivery_control(prefix,targets):
    q=subprocess.run(['/usr/bin/python3',str(HERE/'egress-delivery.py')],input=json.dumps(dict(targets=targets,host_control=True,timeout=3)).encode(),capture_output=True,timeout=6)
    value=json.loads(q.stdout);tmp=path.with_suffix('.tmp');tmp.write_text(json.dumps(dict(key=key,value=value)));tmp.chmod(0o600);tmp.replace(path);return value
   except Exception:return None
-def overlap_assessment(observe,health):
- # Two independent bounded processes in the SAME runtime. Join before core
- # shutdown, even on failure; no thread may leak into the next variant/job.
- with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
-  pending=executor.submit(health)
+def overlap_assessment(observe, delivery, health=None):
+ # Independent observation, delivery and optional renewal health share the
+ # same exact runtime. Keep wave ordering and Ads/control pairings unchanged.
+ # All tasks finish before a variant's core is stopped or its lease released.
+ with concurrent.futures.ThreadPoolExecutor(max_workers=3 if health is not None else 2) as executor:
+  pending_delivery=executor.submit(delivery)
+  pending_health=executor.submit(health) if health is not None else None
   rows=observe()
-  return rows,pending.result()
+  delivered=pending_delivery.result()
+  if pending_health is None:return rows,delivered
+  return rows,delivered,pending_health.result()
+
 def observation_budget(req):
  # The first discovery pass can settle a slow valid route in waves 2 and 3.
  # Return wave count, first-wave timeout and later-wave timeout (seconds).
  return (3,8,8) if req.get('discovery') or req.get('deep') else (3,3,8)
+def listener_ready(box, process):
+ # Enter this slot's network namespace once for the complete local readiness
+ # check. A pidfd identifies this exact launched process and wakes the helper
+ # immediately on exit, even if a PID is subsequently reused.
+ if process.poll() is not None:return False
+ try:exit_fd=os.pidfd_open(process.pid)
+ except ProcessLookupError:return False
+ try:
+  result=box.net(['/usr/bin/python3','-I','-S',str(HERE/'egress-listener.py'),str(exit_fd)],
+                 pass_fds=(exit_fd,),timeout=63)
+ finally:
+  os.close(exit_fd)
+ return result.stdout.strip()==b'ready' and process.poll() is None
+
 def investigate(req,args,pool=None):
  if pool is None:
   with ResourcePool(args) as own:return investigate(req,args,own)
  discovery=req.get('discovery') is True
  probe_waves,first_timeout,probe_timeout=observation_budget(req)
- targets=sessions.target_registry(req.get('targets'));targets=targets if discovery else [t for t in targets if t.get('driver')!='https-reachability'];plan=req['plan'];r=dict(version='ads-egress.v9',hash=req['hash'],started=req['started'],finished=0,core='',core_sha='',infrastructure=False,code='driver_unavailable',checks=[],samples=[],health=[],delivery=[],attempts=[],evidence=[],wall_ms=0,waves=probe_waves)
+ targets=[t for t in sessions.target_registry(req.get('targets')) if t.get('driver')!='https-reachability'];plan=req['plan'];r=dict(version='ads-egress.v9',hash=req['hash'],started=req['started'],finished=0,core='',core_sha='',infrastructure=False,code='driver_unavailable',checks=[],samples=[],health=[],delivery=[],attempts=[],evidence=[],wall_ms=0,waves=probe_waves)
  conditional_controls=sum(bool(t.get('when_ads_family')) for t in targets)
  base_targets=len(targets)-conditional_controls
  begin=time.monotonic();best=-1
  if len(plan.get('variants',[]))!=2:return r
- for core,path,pin in (core_order(plan) if plan['driver']=='xray' else [NATIVE]):
+ try:engine=required_engine(plan.get('driver'))
+ except ValueError:
+  r['finished']=int(time.time()*1000)
+  return r
+ for core,path,pin in engine.candidates(plan):
   at=time.monotonic();attempt_started=int(time.time()*1000);attempt={'resource_pressure':False,'monitored':False};completed=False;checks=[];samples=[];health=[];delivery=[];code='core_unavailable';stages={};checkpoint=at
   def mark(name):
    nonlocal checkpoint
@@ -222,12 +218,7 @@ def investigate(req,args,pool=None):
      # spawning an identical -test core before every actual launch.
      check=dict(name=v['name'],hash=v['hash'],runtime_hash='',core=False,code='runtime_pending');checks.append(check)
      resolved,_=runtime(config,plan['driver']);body=data;box.resolved=resolved;box.policy(resolved);check['runtime_hash']=lab.digest(body);mark(v['name']+'_resolve')
-     p=box.launch(body);ready=False
-     for _ in range(30):
-      if p.poll() is not None:break
-      ok=box.net(['/usr/bin/python3','-c','import socket;s=socket.socket();s.settimeout(.1);print(s.connect_ex(("127.0.0.1",10808)))'],timeout=2)
-      if ok.stdout.strip()==b'0':ready=True;break
-      time.sleep(.1)
+     ready=listener_ready(box,box.launch(body))
      mark(v['name']+'_ready')
      if not ready:
       code=lab.classify(box.logs(),'runtime_start_failed');check.update(core=False,code=code);break
@@ -244,10 +235,14 @@ def investigate(req,args,pool=None):
      observe_current=lambda:observe(1,r['waves'],probe_timeout)
      if discovery:rows=observe_current()
      else:
-      rows,assets=overlap_assessment(observe_current,lambda:diagnostic_delivery(box,v['name'],req.get('delivery_targets'),8 if req.get('deep') else 6))
+      due=req.get('accepted') is True and req.get('health_due') is True
+      observed=overlap_assessment(
+       observe_current,
+       lambda:diagnostic_delivery(box,v['name'],req.get('delivery_targets'),8 if req.get('deep') else 6),
+       (lambda:scheduled_health_sample(box,v['name'])) if due else None)
+      rows,assets=observed[:2]
       delivery.append(assets)
-      if req.get('accepted') is True and req.get('health_due') is True:
-       health.append(scheduled_health_sample(box,v['name']))
+      if due:health.append(observed[2])
      samples+=rows
      box.stop();code='measured';mark(v['name']+'_probes')
    completed=True;mark('reset')

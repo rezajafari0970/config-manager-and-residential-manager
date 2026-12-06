@@ -12,8 +12,8 @@ import (
 )
 
 type preparedEntry struct {
-	ID, Hash, Candidate, Engine, Code string
-	Healthy                           bool
+	ID, Hash, Candidate, Engine, Code, ExportCountry string
+	Healthy                                          bool
 }
 
 func preparedEntries(ctx context.Context, q conversionQuerier, source, engine string) ([]preparedEntry, error) {
@@ -84,14 +84,18 @@ func (s *Server) tryPreparedExport(w http.ResponseWriter, r *http.Request) (comp
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
-	entries, e := s.store.scopedPreparedEntries(r.Context(), s.store.reader(), source, engine, axis, group)
+	targetID := r.URL.Query().Get("id")
+	var wanted []string
+	if targetID != "" {
+		wanted = []string{targetID}
+	}
+	entries, e := s.store.scopedPreparedEntries(r.Context(), s.store.reader(), source, engine, axis, group, wanted...)
 	if e != nil {
 		failure(w, e)
 		return
 	}
 	healthy := true // Public output always requires current exact-byte connection proof.
 	single := r.URL.Query().Get("single") == "1"
-	targetID := r.URL.Query().Get("id")
 	rotate := single && targetID == ""
 	scope := source + "/" + engine + "/" + strconv.FormatBool(healthy) + "/" + axis + "/" + group
 	if rotate {
@@ -126,6 +130,10 @@ func (s *Server) tryPreparedExport(w http.ResponseWriter, r *http.Request) (comp
 		}
 		eligible = []preparedEntry{chosen}
 	}
+	if e = s.store.namePreparedEntries(r.Context(), s.store.reader(), eligible, axis, group); e != nil {
+		failure(w, e)
+		return
+	}
 	out, e := newExportSpool()
 	if e != nil {
 		failure(w, e)
@@ -142,8 +150,13 @@ func (s *Server) tryPreparedExport(w http.ResponseWriter, r *http.Request) (comp
 		}
 		b, err := io.ReadAll(io.LimitReader(body, repair.MaxBytes+1))
 		body.Close()
-		if err != nil || repair.Digest(b) != v.Candidate {
+		if err != nil || len(b) > repair.MaxBytes || repair.Digest(b) != v.Candidate {
 			http.Error(w, "verified template invalid; retry", 503)
+			return
+		}
+		b, err = renderCountryExport(b, v.ExportCountry)
+		if err != nil {
+			http.Error(w, "unable to label verified template", http.StatusServiceUnavailable)
 			return
 		}
 		if e = out.Line(b); e != nil {
@@ -156,51 +169,61 @@ func (s *Server) tryPreparedExport(w http.ResponseWriter, r *http.Request) (comp
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
-	// Recheck current ownership, controls and health under the writer before
-	// publishing a snapshot. A concurrent deletion must never leak stale output.
-	tx, e := s.store.db.BeginTx(r.Context(), nil)
-	if e != nil {
-		failure(w, e)
-		return
-	}
-	defer tx.Rollback()
-	if rotate {
-		_, e = tx.ExecContext(r.Context(), "INSERT INTO prepared_rotation(scope,cursor) VALUES(?,'') ON CONFLICT DO NOTHING", scope)
-	} else {
-		_, e = tx.ExecContext(r.Context(), "UPDATE metadata SET value=value WHERE key='key-check'")
-	}
-	if e != nil {
-		failure(w, e)
-		return
-	}
-	current, e := s.store.scopedPreparedEntries(r.Context(), tx, source, engine, axis, group)
-	if e != nil {
-		failure(w, e)
-		return
-	}
-	live := map[string]preparedEntry{}
-	for _, v := range current {
-		live[v.ID] = v
-	}
-	for _, v := range written {
-		n, ok := live[v.ID]
-		if !ok || n.Hash != v.Hash || n.Candidate != v.Candidate || (healthy && !n.Healthy) {
-			return false
-		}
-	}
-	if rotate {
-		if _, e = tx.ExecContext(r.Context(), "UPDATE prepared_rotation SET cursor=?,cycle=? WHERE scope=?", written[0].ID, cycle, scope); e != nil {
-			failure(w, e)
-			return
-		}
-	}
-	if e = tx.Commit(); e != nil {
-		failure(w, e)
-		return
-	}
 	if e = out.Rewind(); e != nil {
 		failure(w, e)
 		return
+	}
+	if len(written) != 0 {
+		// Recheck current ownership, controls and health under the writer before
+		// publishing a snapshot. A concurrent deletion must never leak stale output.
+		tx, e := s.store.db.BeginTx(r.Context(), nil)
+		if e != nil {
+			failure(w, e)
+			return
+		}
+		defer tx.Rollback()
+		if rotate {
+			_, e = tx.ExecContext(r.Context(), "INSERT INTO prepared_rotation(scope,cursor) VALUES(?,'') ON CONFLICT DO NOTHING", scope)
+		} else {
+			_, e = tx.ExecContext(r.Context(), "UPDATE metadata SET value=value WHERE key='key-check'")
+		}
+		if e != nil {
+			failure(w, e)
+			return
+		}
+		ids := make([]string, len(written))
+		for i := range written {
+			ids[i] = written[i].ID
+		}
+		current, e := s.store.scopedPreparedEntries(r.Context(), tx, source, engine, axis, group, ids...)
+		if e != nil {
+			failure(w, e)
+			return
+		}
+		if e = s.store.namePreparedEntries(r.Context(), tx, current, axis, group); e != nil {
+			failure(w, e)
+			return
+		}
+		live := map[string]preparedEntry{}
+		for _, v := range current {
+			live[v.ID] = v
+		}
+		for _, v := range written {
+			n, ok := live[v.ID]
+			if !ok || n.Hash != v.Hash || n.Candidate != v.Candidate || n.ExportCountry != v.ExportCountry || (healthy && !n.Healthy) {
+				return false
+			}
+		}
+		if rotate {
+			if _, e = tx.ExecContext(r.Context(), "UPDATE prepared_rotation SET cursor=?,cycle=? WHERE scope=?", written[0].ID, cycle, scope); e != nil {
+				failure(w, e)
+				return
+			}
+		}
+		if e = tx.Commit(); e != nil {
+			failure(w, e)
+			return
+		}
 	}
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	if single || out.array {
@@ -210,10 +233,10 @@ func (s *Server) tryPreparedExport(w http.ResponseWriter, r *http.Request) (comp
 	if rotate {
 		w.Header().Set("X-Export-Cycle", strconv.FormatInt(cycle, 10))
 	}
+	w.Header().Set("X-Content-SHA256", out.Hash())
 	if single {
-		w.Header().Set("X-Content-SHA256", written[0].Candidate)
-	} else {
-		w.Header().Set("X-Content-SHA256", out.Hash())
+		setSingleExportTitle(w, countryExportLabel(written[0].ExportCountry), ".json")
+		w.Header().Set("X-Candidate-SHA256", written[0].Candidate)
 	}
 	w.Header().Set("X-Config-Engine", engine)
 	w.Header().Set("X-Verification-Scope", "prepared-only; connection-not-verified")
@@ -224,21 +247,41 @@ func (s *Server) tryPreparedExport(w http.ResponseWriter, r *http.Request) (comp
 	return
 }
 
-func (s *Store) scopedPreparedEntries(ctx context.Context, q readQuerier, source, engine, axis, group string) ([]preparedEntry, error) {
+func (s *Store) namePreparedEntries(ctx context.Context, q readQuerier, entries []preparedEntry, axis, group string) error {
+	if len(entries) == 0 {
+		return nil
+	}
+	candidates := make(map[string]string, len(entries))
+	for _, v := range entries {
+		candidates[v.Hash] = v.Candidate
+	}
+	countries, err := s.exportExitCountries(ctx, q, candidates, axis, group)
+	if err != nil {
+		return err
+	}
+	for i := range entries {
+		entries[i].ExportCountry = countries[entries[i].Hash]
+	}
+	return nil
+}
+
+func (s *Store) scopedPreparedEntries(ctx context.Context, q readQuerier, source, engine, axis, group string, identities ...string) ([]preparedEntry, error) {
 	var rows []Conversion
 	if axis != "" && source == "" {
 		// Network entries already contain the same canonical conversion winners.
 		// Reuse them instead of reading and ranking every input a second time.
-		network, e := s.networkEntries(ctx, q, axis, group)
+		network, e := s.scopedNetworkEntries(ctx, q, axis, group, identities, true)
 		if e != nil {
 			return nil, e
 		}
 		for _, n := range network {
-			rows = append(rows, n.Conversion)
+			if n.Healthy(readStamp(ctx)) {
+				rows = append(rows, n.Conversion)
+			}
 		}
 	} else {
 		var e error
-		rows, e = querySourceConversions(ctx, q, source, 0, true)
+		rows, e = queryScopedConversions(ctx, q, source, identities, "", 0, true, true)
 		if e != nil {
 			return nil, e
 		}
@@ -252,17 +295,17 @@ func (s *Store) scopedPreparedEntries(ctx context.Context, q readQuerier, source
 	if axis == "" || source == "" {
 		return entries, nil
 	}
-	network, e := s.networkEntries(ctx, q, axis, group)
+	network, e := s.scopedNetworkEntries(ctx, q, axis, group, identities, true)
 	if e != nil {
 		return nil, e
 	}
 	members := map[string]bool{}
 	for _, v := range network {
-		members[v.ID] = true
+		members[v.ID+"/"+v.Hash+"/"+v.CandidateHash] = v.Healthy(readStamp(ctx))
 	}
 	out := []preparedEntry{}
 	for _, v := range entries {
-		if members[v.ID] {
+		if members[v.ID+"/"+v.Hash+"/"+v.Candidate] {
 			out = append(out, v)
 		}
 	}

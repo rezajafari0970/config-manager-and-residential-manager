@@ -66,6 +66,81 @@ func TestExpiryFindsSharedOwnersAndResponseOnlySources(t *testing.T) {
 	}
 }
 
+// The single writer keeps its temp tables across turns. A full queue rebuild
+// materializes conversion_sync_inputs, even when it finds no live inputs.
+func TestExpiryOnlyRetiringEventsSkipsQueueRebuild(t *testing.T) {
+	s := testStore(t)
+	if _, err := s.db.Exec(`DROP TABLE IF EXISTS temp.conversion_sync_inputs;
+		INSERT INTO egress_events(hash,at,state,reason) VALUES('past',1,'UNKNOWN','unavailable')`); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Expire(context.Background(), time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	var events, rebuilds int
+	if err := s.db.QueryRow(`SELECT
+		(SELECT count(*) FROM egress_events WHERE hash='past'),
+		(SELECT count(*) FROM sqlite_temp_master WHERE name='conversion_sync_inputs')`).Scan(&events, &rebuilds); err != nil {
+		t.Fatal(err)
+	}
+	if events != 0 || rebuilds != 0 {
+		t.Fatalf("remaining events %d, queue rebuilds %d", events, rebuilds)
+	}
+}
+
+func TestExpiryRetiringEventsAndInventoryStillRebuildsQueue(t *testing.T) {
+	s := testStore(t)
+	if _, err := s.db.Exec(`DROP TABLE IF EXISTS temp.conversion_sync_inputs;
+        INSERT INTO egress_events(hash,at,state,reason) VALUES('past',1,'UNKNOWN','unavailable');
+        INSERT INTO artifacts(id,hash,kind,size,created,expires) VALUES('old','old-hash','vless',1,1,1)`); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Expire(context.Background(), time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	var events, artifacts, rebuilds int
+	if err := s.db.QueryRow(`SELECT (SELECT count(*) FROM egress_events WHERE hash='past'),
+        (SELECT count(*) FROM artifacts WHERE id='old'),
+        (SELECT count(*) FROM sqlite_temp_master WHERE name='conversion_sync_inputs')`).Scan(&events, &artifacts, &rebuilds); err != nil {
+		t.Fatal(err)
+	}
+	if events != 0 || artifacts != 0 || rebuilds != 1 {
+		t.Fatalf("remaining events %d, artifacts %d, queue rebuilds %d", events, artifacts, rebuilds)
+	}
+}
+
+func TestDispatchSettingsBoundsFreshAndExpiredLeasesOnWAL(t *testing.T) {
+	s := testStore(t)
+	ctx := context.Background()
+	now := time.Now()
+	for _, name := range []string{"ready", "expired", "leased", "future", "disabled"} {
+		src := testSource()
+		src.Name, src.URL = name, "https://example.invalid/"+name
+		src.Enabled = name != "disabled"
+		if _, err := s.Save(ctx, "", 0, src); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := s.db.Exec(`UPDATE sources SET next_run=CASE WHEN name='future' THEN ? ELSE 0 END,
+		lease_token=CASE WHEN name IN ('leased','expired') THEN 'lease' ELSE '' END,
+		lease_until=CASE WHEN name='leased' THEN ? ELSE 0 END`, now.Add(time.Hour).UnixNano(), now.Add(time.Hour).UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+	conn, err := s.db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	limited, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	for _, n := range []int{0, 1, 2, 4} {
+		settings, due, err := s.DispatchSettings(limited, now, n)
+		if err != nil || settings.Concurrency < 1 || due != min(n, 2) {
+			t.Fatalf("limit=%d due=%d settings=%+v err=%v", n, due, settings, err)
+		}
+	}
+}
+
 func BenchmarkQueueExpiredSources(b *testing.B) {
 	ctx := context.Background()
 	s, err := Open(filepath.Join(b.TempDir(), "data", "panel.db"), bytes.Repeat([]byte{7}, 32))

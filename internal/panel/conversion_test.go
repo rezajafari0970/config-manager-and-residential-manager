@@ -237,7 +237,7 @@ func TestSQLiteRecycledConnectionsKeepCascadesAndDurability(t *testing.T) {
 	}
 	// Force a different physical SQLite connection for each subsequent operation.
 	s.db.SetMaxIdleConns(0)
-	for pragma, want := range map[string]int{"foreign_keys": 1, "busy_timeout": 5000, "synchronous": 2} {
+	for pragma, want := range map[string]int{"foreign_keys": 1, "busy_timeout": 5000, "synchronous": 1} {
 		var got int
 		if e := s.db.QueryRow("PRAGMA " + pragma).Scan(&got); e != nil || got != want {
 			t.Fatal("recycled connection", pragma, got, e)
@@ -354,7 +354,7 @@ func TestUnavailableConversionDoesNotBreakJSONLinesAndRequeues(t *testing.T) {
 
 // Synthetic private-worker receipt for state-machine tests, never network proof.
 func syntheticCompatibilityEvidence() map[string]string {
-	e := map[string]string{"payload_version": "payload_v1", "payload_download": "passed", "payload_upload": "passed", "payload_recheck": "passed", "payload_download_bytes": "2097152", "payload_upload_bytes": "1048576"}
+	e := map[string]string{"network_route_version": "v32", "network_transfer_cf_down": "synthetic", "network_transfer_cf_up": "synthetic", "network_transfer_ls_down": "synthetic", "network_transfer_ls_up": "synthetic", "network_bytes_cf_down": "1048576", "network_bytes_cf_up": "0", "network_bytes_ls_down": "0", "network_bytes_ls_up": "1048576", "network_route_instagram": "passed", "network_route_twitter": "passed", "network_detail_instagram": "synthetic", "network_detail_twitter": "synthetic", "network_detail_google": "synthetic", "network_detail_telegram": "synthetic", "network_route_google": "passed", "network_route_telegram": "passed", "minimal_health_version": "minimal_health_v1", "minimal_download": "passed", "minimal_upload": "passed", "minimal_download_bytes": "65536", "minimal_upload_bytes": "65536"}
 	for _, k := range []string{"https", "dns_tcp", "dns_udp", "doh_cloudflare", "doh_google", "quic_vn", "bundled_core", "target_core", "app_import_contract"} {
 		e[k] = "passed"
 	}

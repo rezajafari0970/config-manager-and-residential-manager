@@ -21,6 +21,10 @@ Back up the database, its WAL (if present), immutable blob directory, panel conf
 
 ## Upgrade and recovery
 
+The panel checks the database identity before announcing readiness. The installer authenticates the existing store with its configured key and records its identity in `/etc/config-repair/panel.json.database-id`. Include this file with the protected configuration in each matched backup. If the database disappears or the configured path points at another instance, startup stops before initializing storage. Restore the matching database, WAL, vault and configuration together before starting the panel.
+
+For an existing installation managed outside the installer, run the candidate release's `config-panel -bind-database -config /etc/config-repair/panel.json` as root before switching releases. This operation verifies the existing database and publishes its first binding beside the configuration. A different store cannot replace that binding. The installer's `-initialize` step is reserved for new installations with a clean data path.
+
 Schema 55 identifies VMess shares that put a cipher name in the transport TLS field. Residential results for those original shares show an explicit unsupported reason. The ordinary diagnostics can exercise the proposed interpretations separately. The upgrade preserves the original receipt and any matching structural failure when it corrects a previously scheduled compatibility review. An incompatible local listener can be identified before trying another version of the same core.
 
 A due, source-owned retirement confirmation can take a maintenance turn after seven other maintenance grants while it remains overdue. The missed-grant count survives a worker or panel restart. On the existing third maintenance turn, a previously verified route whose proof has expired can renew ahead of a newly withheld input that has never qualified. Country guards and accepted-route safety checks keep their priority.

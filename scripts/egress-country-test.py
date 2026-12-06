@@ -25,6 +25,19 @@ class Countries(unittest.TestCase):
   db=self.root/'other.sqlite';updater.build(b'8.8.8.0,8.8.8.255,MO\n',db)
   other={**self.entry,'name':'other','lineage':'other','path':str(db),'sha256':hashlib.sha256(db.read_bytes()).hexdigest()};self.write([self.entry,other]);self.registry.refresh(self.config)
   self.assertEqual(self.registry.lookup('8.8.8.8')['status'],'country_provider_disagreement')
+ def test_empty_or_unauthenticated_batch_does_not_open_a_cold_provider(self):
+  from unittest.mock import patch
+  registry=country.Registry();self.addCleanup(registry.close)
+  row=dict(ip='8.8.8.8',actual_ads=True,echo=True,tls=True,same_stream=True)
+  incomplete=[{**row,field:False} for field in ('actual_ads','echo','tls','same_stream')]
+  with patch.object(registry,'refresh',wraps=registry.refresh) as refresh:
+   for rows in ([],incomplete):
+    self.assertIs(registry.attach(rows,self.config),rows)
+   refresh.assert_not_called()
+   self.assertFalse(any('geo' in x for x in incomplete))
+   registry.attach([row],self.config)
+   refresh.assert_called_once_with(self.config)
+   self.assertEqual(row['geo']['country'],'TR')
  def test_only_authenticated_ads_attached(self):
   row=dict(ip='8.8.8.8',actual_ads=True,echo=True,tls=True,same_stream=True)
   rows=self.registry.attach([row,{**row,'actual_ads':False},{**row,'tls':False}],self.config)

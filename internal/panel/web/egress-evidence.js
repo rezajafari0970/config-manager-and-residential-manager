@@ -10,7 +10,7 @@ export function egressEvidence(container){
   try{
    if(!cache.has(k)){
     if(!pending.has(k))pending.set(k,schedule(async()=>{
-     const state=await api('/api/egress?view=diagnostics&hash='+encodeURIComponent(hash));
+     const state=await api('/api/egress/evidence/'+encodeURIComponent(hash));
      const x=state.entries.find(x=>x.hash===hash&&String(x.tested)===d.dataset.tested&&String(x.revision)===d.dataset.revision);
      if(!x)throw new Error('شواهد تغییر کرده‌اند؛ در به‌روزرسانی بعدی دوباره دریافت می‌شوند.');
      const text=JSON.stringify({scope:x.decision?.scope,route_assessment:x.route_assessment,ads_exit_network:x.network,delivery:x.decision?.delivery,delivery_receipts:x.report?.delivery,failure_codes:x.decision?.failure_codes,report_version:x.report?.version,coverage_complete:x.decision?.coverage_complete,evidence_profile:x.decision?.evidence_profile,services:x.decision?.services,profiles:x.decision?.profiles,qualified_domains:x.decision?.qualified_domains,ads_coverage:x.decision?.ads_coverage,domain_routes:x.decision?.domains,general_payload_status:x.report?.general_health,code:x.report?.code,checks:x.report?.checks,control_sources:x.decision?.control_sources,attempts:x.report?.attempts,general_payload:x.report?.health,attempt_evidence:x.report?.evidence,samples:x.report?.samples},null,2);
