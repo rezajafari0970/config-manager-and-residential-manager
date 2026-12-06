@@ -19,6 +19,7 @@ integration_checks() {
     go build -trimpath -buildvcs=false -o bin/config-probe-plan ./cmd/config-probe-plan
     go build -trimpath -buildvcs=false -o bin/config-probe-worker ./cmd/config-probe-worker
     python3 scripts/client-compat-test.py
+    python3 -B scripts/audit-inputs-test.py
     python3 scripts/live-probe-test.py
     python3 scripts/payload-quality-test.py
     python3 scripts/minimal-health-test.py

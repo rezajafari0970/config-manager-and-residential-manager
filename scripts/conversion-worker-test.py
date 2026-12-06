@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Isolated durable conversion queue and real sandbox acceptance, optional read-only canary."""
-import argparse,base64,hashlib,json,os,pathlib,secrets,subprocess,tempfile,time,urllib.request,urllib.parse
+import argparse,base64,json,os,pathlib,secrets,subprocess,tempfile,time,urllib.request,urllib.parse
+from audit_inputs import conversion_pages, raw_revision_error
+
 ROOT=pathlib.Path(__file__).resolve().parents[1]
 ORIGIN='http://127.0.0.1:18194'
 def get(url,production=False,with_headers=False):
@@ -23,11 +25,9 @@ def main():
   samples.append(('vless://00000000-0000-4000-8000-000000000002@192.0.2.1:443?security=reality&sni=example.com&fp=chrome&pbk='+base64.urlsafe_b64encode(bytes([2])*32).decode().rstrip('=')+'&sid=ab&support-x25519mlkem768=true').encode())
   samples.append(b'vless://00000000-0000-4000-8000-000000000003@vpn.example.com:443?security=none&type=tcp&headerType=http&host=example.com')
   if args.live_canary:
-   records=[]
-   for page in range(100):
-    state=json.loads(get('http://127.0.0.1:18191/api/conversions?healthy=1&page='+str(page),True))
-    rows=state['entries'];records.extend(rows)
-    if len(rows)<100:break
+   def fetch_page(page):
+    return json.loads(get('http://127.0.0.1:18191/api/conversions?healthy=1&page='+str(page),True))
+   records,receipt['live_inventory']=conversion_pages(fetch_page)
    records.sort(key=lambda x:(x['kind'],x['hash']))
    picked=[];kinds=set()
    for x in records:
@@ -38,7 +38,7 @@ def main():
     if n>=args.live_canary:break
     try:
      raw,headers=get('http://127.0.0.1:18191/output/raw/'+item['id'],True,with_headers=True)
-     if len(raw)>2*1024*1024 or headers.get('X-Raw-SHA256')!=item['hash'] or hashlib.sha256(raw).hexdigest()!=headers.get('X-Content-SHA256'):continue
+     if len(raw)>2*1024*1024 or raw_revision_error(raw,headers,item.get('hash')):continue
      samples.append(raw);n+=1
     except OSError:continue
    receipt['live_samples']=n

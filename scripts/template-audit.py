@@ -3,7 +3,9 @@
 No raw bytes, addresses, credentials or subscription tokens are written to receipts.
 Uses the existing isolated core sandbox. This audit does not grant publication.
 """
-import argparse,re,base64,collections,concurrent.futures,hashlib,importlib.util,json,pathlib,queue,secrets,subprocess,time,urllib.request,urllib.parse
+import argparse,re,base64,collections,concurrent.futures,importlib.util,json,pathlib,queue,secrets,subprocess,time,urllib.request,urllib.parse
+from audit_inputs import conversion_pages, raw_revision_error
+
 HERE=pathlib.Path(__file__).resolve().parent
 def module(name,file):
  s=importlib.util.spec_from_file_location(name,HERE/file);m=importlib.util.module_from_spec(s);s.loader.exec_module(m);return m
@@ -35,31 +37,36 @@ def run(a):
  host=a.host or urllib.parse.urlsplit(json.loads(pathlib.Path(a.runtime_config).read_text())['public_origin']).netloc
  headers={'Host':host,'X-Forwarded-Proto':'https'}
  def fetch(path):
-  with urllib.request.urlopen(urllib.request.Request(a.base+path,headers=headers),timeout=20) as response:return response.read(8*1024*1024)
- entries=[];seen=set()
- for page in range(100):
-  rows=json.loads(fetch('/api/conversions?page='+str(page)))['entries']
-  for e in rows:
-   if e['id'] not in seen:entries.append(e);seen.add(e['id'])
-  if len(rows)<100:break
- records=[];candidates={};raw_seen=set()
+  with urllib.request.urlopen(urllib.request.Request(a.base+path,headers=headers),timeout=20) as response:
+   body=response.read(8*1024*1024+1)
+   if len(body)>8*1024*1024:
+    raise ValueError('response exceeds audit limit')
+   return body,response.headers
+ def fetch_page(page):
+  body,_=fetch('/api/conversions?page='+str(page))
+  return json.loads(body)
+ entries,coverage=conversion_pages(fetch_page)
+ records=[];candidates={};raw_seen=set();versions=set()
  def prepare(e):
+  fallback=safe_label(e['kind'])+'+unparsed'
   if not e.get('available'):
-   return e,'',{'code':'unverified_output'},safe_label(e['kind'])+'+unparsed'
+   return e,'','',{'code':'unverified_output'},fallback
   try:
-   raw=fetch('/output/raw/'+e['id']+'?preview=1')
-   h=lab.digest(raw)
-   if h!=e['hash']:
-    return e,'',{'code':'snapshot_changed'},safe_label(e['kind'])+'+unparsed'
-   plan=json.loads(subprocess.run([a.compiler,'--template'],input=raw,capture_output=True,check=True,timeout=12).stdout)
-   return e,h,plan,raw_family(raw,e['kind'])
-  except urllib.error.HTTPError as ex:return e,'',{'code':'snapshot_http_'+str(ex.code)},safe_label(e['kind'])+'+unparsed'
-  except Exception as ex:return e,'',{'code':'snapshot_or_prepare_'+type(ex).__name__},safe_label(e['kind'])+'+unparsed'
+   body,response_headers=fetch('/output/raw/'+e['id']+'?preview=1')
+   issue=raw_revision_error(body,response_headers,e.get('hash'))
+   if issue:
+    return e,'','',{'code':issue},fallback
+   plan=json.loads(subprocess.run([a.compiler,'--template'],input=body,capture_output=True,check=True,timeout=12).stdout)
+   return e,e['hash'],response_headers['X-Content-SHA256'],plan,raw_family(body,e['kind'])
+  except urllib.error.HTTPError as ex:return e,'','',{'code':'snapshot_http_'+str(ex.code)},fallback
+  except Exception as ex:return e,'','',{'code':'snapshot_or_prepare_'+type(ex).__name__},fallback
  with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
-  for e,h,plan,f in pool.map(prepare,entries):
+  for e,h,served,plan,f in pool.map(prepare,entries):
    if h and h in raw_seen:continue
    raw_seen.add(h)
-   row={'identity':e['id'],'raw_sha256':h,'family':f,'prepare':plan.get('code'),'normal':'not_run','connection':'not_run','inventory_state':e['state'],'inventory_code':e['code']}
+   version=plan.get('version')
+   if version:versions.add(version)
+   row={'identity':e['id'],'raw_sha256':h,'export_sha256':served,'family':f,'prepare':plan.get('code'),'normal':'not_run','connection':'not_run','inventory_state':e['state'],'inventory_code':e['code']}
    records.append(row)
    for c in plan.get('candidates',[]):
     data=base64.b64decode(c['config'],validate=True);assert lab.digest(data)==c['sha256']
@@ -125,7 +132,7 @@ def run(a):
  for f in sorted({x['family'] for x in records}):
   rows=[x for x in records if x['family']==f]
   summary.append({'family':f,'inputs':len(rows),'build_passed':sum(x['normal']=='passed' for x in rows),'unverified_output':sum(x['prepare']=='unverified_output' for x in rows),'prepare_rejected':sum(x['normal']=='not_run' and x['prepare']!='unverified_output' and not str(x['prepare']).startswith('snapshot_') for x in rows),'snapshot_unavailable':sum(str(x['prepare']).startswith('snapshot_') for x in rows),'build_rejected':sum(x['normal']=='rejected' for x in rows),'connection_samples':sum(x['family']==f for x in selected),'connected_samples':sum(x['family']==f and x.get('result',{}).get('connection')=='passed' for x in selected),'native_ping_passed':sum(x['family']==f and x.get('native',{}).get('ok') is True for x in selected)})
- report={'version':'template-audit.v1','tested':int(time.time()),'template':'v7','target':'v2rayNG2.3.15','android_apk':'not_run','carriers':'not_run','inputs':len(records),'unique_candidates':len(candidates),'per_family':a.per_family,'families':summary,'records':records,'native_samples':[{'family':x['family'],'sha256':x['candidate']['sha256'],**x.get('native',{})} for x in selected]}
+ report={'version':'template-audit.v1','tested':int(time.time()),'template':next(iter(versions)) if len(versions)==1 else None,'template_versions':sorted(versions),'inventory':coverage,'target':'v2rayNG2.3.15','android_apk':'not_run','carriers':'not_run','inputs':len(records),'unique_candidates':len(candidates),'per_family':a.per_family,'families':summary,'records':records,'native_samples':[{'family':x['family'],'sha256':x['candidate']['sha256'],**x.get('native',{})} for x in selected]}
  pathlib.Path(a.report).write_text(json.dumps(report,indent=2));print(json.dumps({'stage':'complete','families':summary,'report':a.report}),flush=True)
 if __name__=='__main__':
  p=argparse.ArgumentParser();p.add_argument('--base',default='http://127.0.0.1:18191');p.add_argument('--host');p.add_argument('--runtime-config',default='/etc/config-repair/panel.json');p.add_argument('--compiler',default=str(HERE.parent/'config-probe-plan' if (HERE.parent/'config-probe-plan').exists() else HERE.parent/'.local/config-probe-plan'));p.add_argument('--per-family',type=int,choices=(1,2,3),default=3);p.add_argument('--timeout',type=int,default=7);p.add_argument('--native-helper');p.add_argument('--report',required=True);run(p.parse_args())
