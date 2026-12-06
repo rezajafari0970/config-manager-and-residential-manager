@@ -5,7 +5,8 @@ bash -n install.sh
 python3 scripts/installer-download-test.py
 python3 scripts/installer-database-test.py
 test -z "$(gofmt -l cmd internal)"
-go mod verify
+python3 -B scripts/verify-go-modules-test.py
+python3 -B scripts/verify-go-modules.py
 go vet ./...
 go test -race -timeout=30m ./...
 go build -trimpath -buildvcs=false -o bin/config-compat ./cmd/config-compat
