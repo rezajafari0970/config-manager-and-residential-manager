@@ -1,6 +1,7 @@
 package panel
 
 import (
+	"bufio"
 	"crypto/sha256"
 	"encoding/hex"
 	"github.com/rezajafari0970/config-manager-and-residential-manager/internal/transient"
@@ -16,25 +17,39 @@ import (
 type exportSpool struct {
 	file     *os.File
 	digest   hash.Hash
+	buffer   *bufio.Writer
+	writer   io.Writer
 	array    bool
 	count    int
 	finished bool
 }
+
+var (
+	exportArrayStart = []byte{'['}
+	exportArrayComma = []byte{','}
+	exportLineBreak  = []byte{'\n'}
+)
 
 func newExportSpool() (*exportSpool, error) {
 	f, _, e := transient.NewFile()
 	if e != nil {
 		return nil, e
 	}
-	return &exportSpool{file: f, digest: sha256.New()}, nil
+	buffer := bufio.NewWriterSize(f, 32<<10)
+	digest := sha256.New()
+	return &exportSpool{file: f, digest: digest, buffer: buffer, writer: io.MultiWriter(buffer, digest)}, nil
 }
-func (s *exportSpool) Close() error { return s.file.Close() }
+func (s *exportSpool) Close() error {
+	// After cancellation, even a small write must fail instead of entering the buffer.
+	s.writer = s.file
+	return s.file.Close()
+}
 func (s *exportSpool) Line(b []byte) error {
-	w := io.MultiWriter(s.file, s.digest)
+	w := s.writer
 	if s.array {
-		separator := []byte("[")
+		separator := exportArrayStart
 		if s.count > 0 {
-			separator = []byte(",")
+			separator = exportArrayComma
 		}
 		if _, e := w.Write(separator); e != nil {
 			return e
@@ -44,7 +59,7 @@ func (s *exportSpool) Line(b []byte) error {
 	if _, e := w.Write(b); e != nil {
 		return e
 	}
-	_, e := w.Write([]byte{'\n'})
+	_, e := w.Write(exportLineBreak)
 	return e
 }
 func (s *exportSpool) Hash() string { return hex.EncodeToString(s.digest.Sum(nil)) }
@@ -54,10 +69,14 @@ func (s *exportSpool) Rewind() error {
 		if s.count == 0 {
 			ending = "[]\n"
 		}
-		if _, e := io.MultiWriter(s.file, s.digest).Write([]byte(ending)); e != nil {
+		if _, e := s.writer.Write([]byte(ending)); e != nil {
 			return e
 		}
 		s.finished = true
+	}
+	// Flush before emitting headers so even a delayed write error aborts the export.
+	if err := s.buffer.Flush(); err != nil {
+		return err
 	}
 	_, e := s.file.Seek(0, io.SeekStart)
 	return e

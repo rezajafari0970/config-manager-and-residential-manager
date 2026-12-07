@@ -38,7 +38,24 @@ func TestLargeExportSpoolExactBytesChecksumAndNoPlaintextPath(t *testing.T) {
 		t.Fatal("JSONL bytes changed", e)
 	}
 	s.Close()
-	if e = s.Line(line); e == nil {
+	if e = s.Line([]byte("{}")); e == nil {
 		t.Fatal("storage failure was ignored")
+	}
+}
+
+func TestExportSpoolPropagatesBufferedErrorBeforePublication(t *testing.T) {
+	s, err := newExportSpool()
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.array = true
+	if err := s.Line([]byte("{}")); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.file.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Rewind(); err == nil {
+		t.Fatal("buffered write failure must abort publication")
 	}
 }

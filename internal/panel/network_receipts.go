@@ -15,11 +15,12 @@ import (
 // A compact projection of the service and exit checks for this exact measurement.
 // Ownership, expiry and the current result are checked on every read.
 type networkReceipt struct {
-	raw, candidate        string
-	tested                int64
-	measured, qualified   bool
-	failures              []string
-	witness, observations string
+	raw, candidate                    string
+	tested                            int64
+	verifiedCode, measured, qualified bool
+	failures                          []string
+	witness, observations             string
+	exitRows                          []networkclass.ExitObservation
 }
 
 type networkReceiptCache struct {
@@ -50,19 +51,33 @@ func (c *networkReceiptCache) fromBytes(metadata []byte) networkReceipt {
 }
 
 func parseNetworkReceipt(metadata []byte) networkReceipt {
-	var e struct {
+	// Country exports accept older measurement metadata without a service code.
+	// Keep the service decision separate while sharing the immutable witnesses.
+	type exitEvidence struct {
 		Raw       string            `json:"raw_sha256"`
 		Candidate string            `json:"candidate_sha256"`
 		Runtime   string            `json:"runtime_sha256"`
 		Pipeline  string            `json:"pipeline"`
 		Tested    int64             `json:"tested"`
-		Code      string            `json:"code"`
 		Checks    map[string]string `json:"checks"`
 	}
-	if json.Unmarshal(metadata, &e) != nil || e.Candidate != e.Runtime || e.Pipeline != convert.Version || e.Code != "https_payload_verified" {
+	var e struct {
+		exitEvidence
+		Code string `json:"code"`
+	}
+	err := json.Unmarshal(metadata, &e)
+	if err != nil {
+		// Historically the country reader ignored the optional code entirely.
+		// A malformed code must still fail service validation.
+		e.exitEvidence = exitEvidence{}
+		if json.Unmarshal(metadata, &e.exitEvidence) != nil {
+			return networkReceipt{}
+		}
+	}
+	if e.Candidate != e.Runtime || e.Pipeline != convert.Version {
 		return networkReceipt{}
 	}
-	receipt := networkReceipt{raw: e.Raw, candidate: e.Candidate, tested: e.Tested}
+	receipt := networkReceipt{raw: e.Raw, candidate: e.Candidate, tested: e.Tested, verifiedCode: err == nil && e.Code == "https_payload_verified"}
 	checks := e.Checks
 	if checks["network_exit_version"] == networkclass.ExitVersion {
 		switch checks["network_exit_status"] {
@@ -70,6 +85,7 @@ func parseNetworkReceipt(metadata []byte) networkReceipt {
 			receipt.witness = "insufficient"
 		case "observed":
 			if observations, ok := networkclass.ParseExitChecks(checks); ok {
+				receipt.exitRows = observations
 				encoded, err := json.Marshal(observations)
 				if err != nil {
 					return receipt
@@ -79,7 +95,7 @@ func parseNetworkReceipt(metadata []byte) networkReceipt {
 			}
 		}
 	}
-	if checks["network_route_version"] != "v32" {
+	if !receipt.verifiedCode || checks["network_route_version"] != "v32" {
 		return receipt
 	}
 	complete := true
@@ -132,7 +148,7 @@ func (s *Store) networkReceipts(ctx context.Context, q readQuerier, hashesJSON s
 			return nil, err
 		}
 		proof := s.networkProofs.fromBytes(metadata)
-		if proof.raw == raw && proof.candidate == candidate && proof.tested >= tested && proof.tested <= now && proof.tested < until {
+		if proof.verifiedCode && proof.raw == raw && proof.candidate == candidate && proof.tested >= tested && proof.tested <= now && proof.tested < until {
 			receipts[raw] = proof
 		}
 	}

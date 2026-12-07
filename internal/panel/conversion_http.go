@@ -53,15 +53,14 @@ const conversionQuery = `WITH choices AS (
 
 // Limit both raw and historical identity vetoes to identities which could be
 // returned. Even large revalidation batches run under the publication fence.
-const conversionScopeSuffix = `),
-relevant(hash) AS MATERIALIZED (
+const conversionPolicyCTEs = `relevant(hash) AS MATERIALIZED (
  SELECT m.raw_hash FROM ident x CROSS JOIN memberships m ON m.artifact_id=x.id
  UNION SELECT o.hash FROM ident x CROSS JOIN egress_owners o ON o.identity=x.id
-),` + conversionScopedExclusions + `, choices AS`
+),` + conversionScopedExclusions
 
 func scopeConversionQuery(query, identities string) string {
-	scope := "WITH ident(id) AS MATERIALIZED (" + identities + conversionScopeSuffix
-	query = strings.Replace(query, "WITH choices AS", scope, 1)
+	scope := "WITH ident(id) AS MATERIALIZED (" + identities + "), " + conversionPolicyCTEs
+	query = strings.Replace(query, "WITH choices AS", scope+", choices AS", 1)
 	return strings.Replace(query, inputOutputGate, " AND m.raw_hash NOT IN (SELECT hash FROM blocked) AND a.id NOT IN (SELECT id FROM blocked_id) ", 1)
 }
 

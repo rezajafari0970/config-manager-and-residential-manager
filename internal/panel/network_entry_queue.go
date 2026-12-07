@@ -71,19 +71,11 @@ type networkEntryProgress struct {
 func networkIngressCoverage(ctx context.Context, q readQuerier) (networkEntryProgress, error) {
 	var p networkEntryProgress
 	stamp := readStamp(ctx)
-	vetoes, err := networkCoverageExclusions(ctx, q, stamp)
+	plan, err := networkCoverageQueryPrefix(ctx, q, stamp)
 	if err != nil {
 		return p, err
 	}
-	err = q.QueryRowContext(ctx, vetoes+`,
- members AS MATERIALIZED (
- SELECT a.id, max(CASE WHEN `+networkEntryActiveControls+` AND m.raw_hash NOT IN (SELECT hash FROM blocked)
- AND a.id NOT IN (SELECT id FROM blocked_id) THEN 1 ELSE 0 END) AS eligible`+
-		networkEntryOwners+` GROUP BY a.id), detached AS MATERIALIZED (
- SELECT DISTINCT i.identity FROM network_entry_intake i
- JOIN sources s ON s.id=i.source_id AND s.enabled=1
- WHERE i.expires>?1 AND `+networkIntakeReadControls+` AND i.raw_hash NOT IN (SELECT hash FROM blocked) AND i.identity NOT IN (SELECT id FROM blocked_id)
- AND NOT EXISTS(SELECT 1 FROM members WHERE members.id=i.identity AND members.eligible)), detached_first AS (
+	err = q.QueryRowContext(ctx, plan+`
  SELECT coalesce(f.first_assessed,(SELECT p.parsed FROM network_entry_profiles p WHERE p.identity=d.identity),0) AS first_assessed
  FROM detached d LEFT JOIN network_entry_first_assessments f ON f.fingerprint=unhex(d.identity)), current_entries AS (
  SELECT m.eligible,coalesce(f.first_assessed,p.parsed,0) AS first_assessed,p.parsed,p.reason,p.checked,p.expires

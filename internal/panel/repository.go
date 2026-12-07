@@ -822,15 +822,50 @@ type Stats struct {
 	DisabledConfigs int   `json:"disabled_configs"`
 }
 
+type headerStats struct {
+	Sources  int `json:"sources"`
+	Fetching int `json:"fetching"`
+	Configs  int `json:"configs"`
+}
+
+// The common page header needs one count per owned, unexpired identity.
+// Ownership is enough here even when several sources supply different bytes.
+func (s *Store) headerStats(ctx context.Context) (headerStats, error) {
+	var v headerStats
+	err := s.read(ctx).QueryRowContext(ctx, `SELECT count(*),count(*) FILTER (WHERE state='fetching'),
+		(SELECT count(*) FROM artifacts a WHERE a.expires>? AND EXISTS (
+			SELECT 1 FROM memberships m WHERE m.artifact_id=a.id
+		)) FROM sources`, readStamp(ctx)).Scan(&v.Sources, &v.Fetching, &v.Configs)
+	return v, err
+}
+
 func (s *Store) Stats(ctx context.Context) (Stats, error) {
 	var v Stats
-	e := s.read(ctx).QueryRowContext(ctx, "SELECT count(*),coalesce(sum(enabled),0),coalesce(sum(state='fetching'),0),coalesce(sum(state IN ('error','invalid')),0),coalesce(sum(enabled=1 AND EXISTS(SELECT 1 FROM memberships m JOIN artifacts a ON a.id=m.artifact_id WHERE m.source_id=sources.id AND a.expires>CAST(unixepoch('subsec')*1000 AS INTEGER))),0),coalesce(sum(enabled=1 AND NOT EXISTS(SELECT 1 FROM memberships m JOIN artifacts a ON a.id=m.artifact_id WHERE m.source_id=sources.id AND a.expires>CAST(unixepoch('subsec')*1000 AS INTEGER))),0),coalesce(sum(content_state IN ('invalid','partial','unrecognized','error_response')),0) FROM sources").Scan(&v.Sources, &v.Enabled, &v.Fetching, &v.Errors, &v.GivingConfigs, &v.EmptySources, &v.InvalidSources)
+	now := readStamp(ctx)
+	q := s.read(ctx)
+	var enabledSources int
+	e := q.QueryRowContext(ctx, `SELECT count(*),coalesce(sum(enabled),0),
+		count(*) FILTER (WHERE state='fetching'),
+		count(*) FILTER (WHERE state IN ('error','invalid')),
+		count(*) FILTER (WHERE enabled=1 AND EXISTS (
+			SELECT 1 FROM memberships m JOIN artifacts a ON a.id=m.artifact_id
+			WHERE m.source_id=sources.id AND a.expires>?
+		)),count(*) FILTER (WHERE enabled=1),
+		count(*) FILTER (WHERE content_state IN ('invalid','partial','unrecognized','error_response'))
+		FROM sources`, now).Scan(&v.Sources, &v.Enabled, &v.Fetching, &v.Errors, &v.GivingConfigs, &enabledSources, &v.InvalidSources)
 	if e != nil {
 		return v, e
 	}
-	e = s.read(ctx).QueryRowContext(ctx, "SELECT count(*),coalesce(sum(m.size),0)"+representativeJoin+"WHERE a.expires>?", readStamp(ctx)).Scan(&v.Configs, &v.Bytes)
+	v.EmptySources = enabledSources - v.GivingConfigs
+
+	// SQLite takes the bare size from the row that supplied the single MIN.
+	// The (source_id, artifact_id) key makes that representative unique.
+	e = q.QueryRowContext(ctx, `SELECT count(*),coalesce(sum(size),0) FROM (
+		SELECT m.size,min(m.source_id) FROM memberships m JOIN artifacts a ON a.id=m.artifact_id
+		WHERE a.expires>? GROUP BY m.artifact_id
+	)`, now).Scan(&v.Configs, &v.Bytes)
 	if e == nil {
-		e = s.read(ctx).QueryRowContext(ctx, "SELECT count(*) FROM config_controls c JOIN artifacts a ON a.id=c.id WHERE c.action='disabled' AND c.expires>? AND a.expires>?", readStamp(ctx), readStamp(ctx)).Scan(&v.DisabledConfigs)
+		e = q.QueryRowContext(ctx, "SELECT count(*) FROM config_controls c JOIN artifacts a ON a.id=c.id WHERE c.action='disabled' AND c.expires>? AND a.expires>?", now, now).Scan(&v.DisabledConfigs)
 	}
 	return v, e
 }

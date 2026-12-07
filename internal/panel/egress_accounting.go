@@ -115,7 +115,7 @@ func egressRenewalCounts(ctx context.Context, q databaseQuery, now int64) (map[s
    WHEN r.hash IS NOT NULL THEN 'route_or_health_loss'
    WHEN j.paused!=0 THEN 'paused'
    WHEN j.token!='' AND j.lease_until>? THEN 'running'
-   WHEN j.hash NOT IN (SELECT hash FROM egress_work) THEN 'cached'
+   WHEN NOT EXISTS(SELECT 1 FROM egress_work w WHERE w.hash=j.hash) THEN 'cached'
    WHEN j.next_run<=? OR (j.tested>0 AND j.retry_streak=0 AND j.valid_until>? AND j.valid_until<=?) THEN 'due'
    ELSE 'scheduled' END AS bucket
  FROM egress_inventory j JOIN egress_unique u ON u.hash=j.hash

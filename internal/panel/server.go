@@ -161,8 +161,9 @@ func (s *Server) Handler() http.Handler {
 }
 func (s *Server) state(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
-	page, _ := strconv.Atoi(r.URL.Query().Get("page"))
-	view := r.URL.Query().Get("view")
+	params := r.URL.Query()
+	page, _ := strconv.Atoi(params.Get("page"))
+	view := params.Get("view")
 	if view != "" && view != "input" && view != "summary" {
 		failure(w, ErrInvalid)
 		return
@@ -175,7 +176,7 @@ func (s *Server) state(w http.ResponseWriter, r *http.Request) {
 	defer finish()
 	sources, outputs := []Source{}, []Artifact{}
 	if view != "summary" {
-		sources, e = s.store.ListPage(ctx, r.URL.Query().Get("q"), page)
+		sources, e = s.store.ListPage(ctx, params.Get("q"), page)
 		if e != nil {
 			failure(w, e)
 			return
@@ -186,7 +187,7 @@ func (s *Server) state(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if view == "" {
-		outputs, e = s.store.OutputsFiltered(ctx, r.URL.Query().Get("kind"), r.URL.Query().Get("repair"), page, false)
+		outputs, e = s.store.OutputsFiltered(ctx, params.Get("kind"), params.Get("repair"), page, false)
 		if e != nil {
 			failure(w, e)
 			return
@@ -197,7 +198,12 @@ func (s *Server) state(w http.ResponseWriter, r *http.Request) {
 		failure(w, e)
 		return
 	}
-	stats, e := s.store.Stats(ctx)
+	var stats any
+	if view == "summary" && params.Get("fields") == "header" {
+		stats, e = s.store.headerStats(ctx)
+	} else {
+		stats, e = s.store.Stats(ctx)
+	}
 	if e != nil {
 		failure(w, e)
 		return

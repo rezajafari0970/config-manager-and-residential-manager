@@ -78,3 +78,42 @@ func TestSweepBusyReferenceCannotStallPublicationOrDelete(t *testing.T) {
 		})
 	}
 }
+
+func TestOpenDuringSweepReferenceCheck(t *testing.T) {
+	v, err := New(t.TempDir(), bytes.Repeat([]byte{7}, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload := []byte("published profile")
+	ref, err := v.PutBytes(context.Background(), payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v.Release(ref.Hash)
+	defer v.CloseSweep()
+
+	read := make(chan error, 1)
+	err = v.Sweep(context.Background(), func(ctx context.Context, hash string) (bool, error) {
+		go func() {
+			r, err := v.Open(hash)
+			if err == nil {
+				var b []byte
+				b, err = io.ReadAll(r)
+				r.Close()
+				if err == nil && !bytes.Equal(b, payload) {
+					err = errors.New("unexpected plaintext")
+				}
+			}
+			read <- err
+		}()
+		select {
+		case err := <-read:
+			return true, err
+		case <-ctx.Done():
+			return false, ctx.Err()
+		}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}

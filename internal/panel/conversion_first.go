@@ -250,22 +250,19 @@ ORDER BY clock.created,clock.hash LIMIT 1`
 // An old unstarted sandbox is not a failed VPN. Opportunistically renew a
 // fresh source-owned infrastructure failure after the due initial-test lane,
 // retaining the seven-to-one maintenance turn and all writer-side fences.
-const ordinaryDueInfrastructure = `
-SELECT j.hash FROM conversion_jobs j
-JOIN conversion_ready_queue ready ON ready.hash=j.hash
-JOIN conversion_results receipt ON receipt.hash=j.hash
-JOIN memberships m ON m.raw_hash=j.hash
-JOIN sources src ON src.id=m.source_id AND src.enabled=1
-JOIN artifacts a ON a.id=m.artifact_id AND a.expires>?1
-WHERE j.token='' AND j.next_run<=?1
- AND receipt.core='blocked' AND receipt.connection='not_run'
- AND receipt.code='probe_infrastructure_error'
+// Start with recoverable receipts. A candidate consults just its current
+// owners and their historical aliases, including exclusions on a sibling.
+var ordinaryDueInfrastructure = `
+SELECT receipt.hash FROM conversion_results receipt
+CROSS JOIN conversion_jobs j ON j.hash=receipt.hash
+CROSS JOIN conversion_ready_queue ready ON ready.hash=receipt.hash
+WHERE receipt.core='blocked' AND receipt.connection='not_run' AND receipt.code='probe_infrastructure_error'
  AND receipt.tested+120000<=?1
+ AND j.token='' AND j.next_run<=?1
  AND coalesce((SELECT CAST(value AS INTEGER) FROM metadata WHERE key='conversion-first-grants'),0)<7
- AND NOT EXISTS(SELECT 1 FROM config_controls c WHERE c.id=a.id AND c.expires>?1)
- AND m.raw_hash NOT IN (SELECT hash FROM input_blocked)
- AND a.id NOT IN (SELECT identity FROM input_blocked_identities)
-GROUP BY j.hash ORDER BY min(receipt.tested),j.hash LIMIT 1`
+ AND EXISTS(SELECT 1 FROM memberships WHERE raw_hash=receipt.hash)
+ AND ` + conversionOwnershipScope("receipt.hash") + ` SELECT ` + currentConversionMemberAt("?1") + `)
+ORDER BY receipt.tested,receipt.hash LIMIT 1`
 
 // First-test indexed lane. Historical turnover can create thousands of due
 // maintenance jobs. When a raw has no receipt, rank just the missing raws,

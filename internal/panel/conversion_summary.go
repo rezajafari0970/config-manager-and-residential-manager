@@ -2,9 +2,10 @@ package panel
 
 import (
 	"context"
+	"strings"
+
 	"github.com/rezajafari0970/config-manager-and-residential-manager/internal/convert"
 	"github.com/rezajafari0970/config-manager-and-residential-manager/internal/repair"
-	"strings"
 )
 
 type CoverageExclusion struct {
@@ -28,52 +29,77 @@ type SourceConversionSummary struct {
 	Issues            map[string]int      `json:"issues,omitempty"`
 }
 
-// Use the same representative ranking and source membership as Output, then
-// aggregate canonical identities, not every historical raw representation.
+// A source owns at most one raw representation per identity: memberships has
+// primary key (source_id, artifact_id). The cross-source ranking used by
+// ordinary exports is unnecessary here. Keep the historical alias vetoes.
 func (s *Store) SourceConversionSummaries(ctx context.Context, sources []Source) (map[string]SourceConversionSummary, error) {
 	out := map[string]SourceConversionSummary{}
 	if len(sources) == 0 {
 		return out, nil
 	}
-	seen := map[string]map[string]bool{}
 	now := readStamp(ctx)
-	end := strings.LastIndex(conversionQuery, "\n SELECT ")
-	q := conversionQuery[:end]
-	q = strings.Replace(q, " SELECT ", " SELECT m.source_id,r.version AS result_version,r.rule AS result_rule,", 1)
-	q = strings.Replace(q, "PARTITION BY a.id", "PARTITION BY m.source_id,a.id", 1)
 	marks := make([]string, len(sources))
-	sourceIDs := make([]any, len(sources))
+	args := make([]any, 0, len(sources)+6)
+	args = append(args, now, now)
 	for i, source := range sources {
 		marks[i] = "?"
-		sourceIDs[i] = source.ID
+		args = append(args, source.ID)
 		out[source.ID] = SourceConversionSummary{}
-		seen[source.ID] = map[string]bool{}
 	}
-	sourceFilter := "m.source_id IN (" + strings.Join(marks, ",") + ")"
-	q = strings.Replace(q, "/* source filter */", "AND "+sourceFilter, 1)
-	// Preserve per-source ranking, but restrict policy checks to the union of
-	// those sources' partitions and their historical ownership aliases.
-	q = scopeConversionQuery(q, "SELECT DISTINCT m.artifact_id FROM memberships m WHERE "+sourceFilter)
-	args := append(sourceIDs, conversionQueryArgs(now)...)
-	args = append(args, sourceIDs...)
-	q += ` SELECT source_id,id,coalesce(result_version,''),coalesce(result_rule,''),coalesce(state,'queued'),coalesce(code,''),coalesce(available,0),coalesce(connection,''),coalesce(valid_until,0),coalesce((SELECT candidate_hash FROM template_preparations p WHERE p.hash=choices.raw_hash AND p.version='` + convert.Version + `'),''),coalesce((SELECT engine FROM template_preparations p WHERE p.hash=choices.raw_hash AND p.version='` + convert.Version + `'),''),coalesce((SELECT code FROM template_preparations p WHERE p.hash=choices.raw_hash AND p.version='` + convert.Version + `'),'')  ,coalesce(core,'not_run'),coalesce(tested,0),coalesce(candidate_hash,'') FROM choices WHERE choice=1`
+	// Include disabled and safety-gated members in the same inventory pass.
+	// Keep the borrowed-owner case in scope even when that owner has left
+	// the current source, and read preparation only at the current version.
+	// Start with the requested sources: an expiry-first plan probes every source
+	// for each live artifact even when the page contains just one source.
+	q := `WITH members AS MATERIALIZED (
+ SELECT m.source_id,m.artifact_id AS id,m.raw_hash AS hash,s.enabled,
+ (s.enabled=0 OR EXISTS(SELECT 1 FROM config_controls c WHERE c.id=a.id AND c.expires>?)) AS paused
+ FROM memberships m CROSS JOIN artifacts a ON a.id=m.artifact_id CROSS JOIN sources s ON s.id=m.source_id
+ WHERE a.expires>? AND m.source_id IN (` + strings.Join(marks, ",") + `)
+), ident(id) AS MATERIALIZED (SELECT DISTINCT id FROM members WHERE enabled=1 AND NOT paused), ` + conversionPolicyCTEs + `
+, classified AS MATERIALIZED (
+ SELECT m.*,CASE WHEN m.paused THEN 'paused' WHEN m.enabled!=1 OR m.hash IN (SELECT hash FROM blocked) OR m.id IN (SELECT id FROM blocked_id) THEN 'safety_policy' ELSE '' END AS exclusion FROM members m
+) SELECT m.source_id,m.id,m.exclusion,
+ coalesce(r.version,''),coalesce(r.rule,''),
+ CASE WHEN j.state='running' AND (j.token='' OR j.lease_until<=?) THEN 'queued' ELSE coalesce(j.state,'queued') END,
+ coalesce(r.code,''),
+ CASE WHEN r.core='passed' AND r.candidate_hash!='' AND r.version=? AND r.connection='passed' AND r.valid_until>?
+ THEN coalesce((SELECT json_extract(e.metadata,'$.engine') FROM conversion_evidence e WHERE e.hash=m.hash),'xray')='xray'
+ ELSE 0 END,
+ coalesce(r.connection,''),coalesce(r.valid_until,0),coalesce(p.candidate_hash,''),coalesce(p.engine,''),coalesce(p.code,''),
+ coalesce(r.core,'not_run'),coalesce(r.tested,0),coalesce(r.candidate_hash,'')
+ FROM classified m LEFT JOIN conversion_jobs j ON m.exclusion='' AND j.hash=m.hash
+ LEFT JOIN conversion_results r ON m.exclusion='' AND r.hash=m.hash
+ LEFT JOIN template_preparations p ON m.exclusion='' AND p.hash=m.hash AND p.version=?
+ ORDER BY m.source_id,m.id`
+	args = append(args, now, convert.Version, now, convert.Version)
 	rows, err := s.read(ctx).QueryContext(ctx, q, args...)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	for rows.Next() {
-		var id, identity string
+		var id, identity, exclusion string
 		var version, rule, state, code, connection string
 		var preparedHash, engine, prepCode, core, candidate string
 		var tested int64
 		var available bool
 		var validUntil int64
-		if err = rows.Scan(&id, &identity, &version, &rule, &state, &code, &available, &connection, &validUntil, &preparedHash, &engine, &prepCode, &core, &tested, &candidate); err != nil {
+		if err = rows.Scan(&id, &identity, &exclusion, &version, &rule, &state, &code, &available, &connection, &validUntil, &preparedHash, &engine, &prepCode, &core, &tested, &candidate); err != nil {
 			return nil, err
 		}
 		v := out[id]
-		seen[id][identity] = true
+		if exclusion != "" {
+			if exclusion == "paused" {
+				v.Coverage.Paused++
+			} else {
+				v.Coverage.Withheld++
+			}
+			v.Coverage.Total++
+			v.Excluded = append(v.Excluded, CoverageExclusion{ID: identity, Reason: exclusion})
+			out[id] = v
+			continue
+		}
 		v.Total++
 		v.Coverage.Add(Conversion{Current: version == convert.Version, State: state, Code: code, Core: core, Connection: connection, ValidUntil: validUntil, Tested: tested, CandidateHash: candidate, Prepared: preparedHash != "", PreparationCode: prepCode}, now)
 		if preparedHash != "" {
@@ -111,38 +137,5 @@ func (s *Store) SourceConversionSummaries(ctx context.Context, sources []Source)
 		}
 		out[id] = v
 	}
-	if err = rows.Err(); err != nil {
-		return nil, err
-	}
-	rows.Close()
-	// Enumerate the same current inventory shown on each source card, including
-	// paused and safety-gated members. Never silently count those as pending.
-	inventoryArgs := append([]any{now, now}, sourceIDs...)
-	inventory, err := s.read(ctx).QueryContext(ctx, `SELECT m.source_id,m.artifact_id,(s.enabled=0 OR EXISTS(SELECT 1 FROM config_controls c WHERE c.id=a.id AND c.expires>?)) FROM memberships m JOIN artifacts a ON a.id=m.artifact_id JOIN sources s ON s.id=m.source_id WHERE a.expires>? AND m.source_id IN (`+strings.Join(marks, ",")+`) ORDER BY m.source_id,m.artifact_id`, inventoryArgs...)
-	if err != nil {
-		return nil, err
-	}
-	defer inventory.Close()
-	for inventory.Next() {
-		var id, identity string
-		var paused bool
-		if err = inventory.Scan(&id, &identity, &paused); err != nil {
-			return nil, err
-		}
-		if seen[id][identity] {
-			continue
-		}
-		v := out[id]
-		reason := "safety_policy"
-		if paused {
-			v.Coverage.Paused++
-			reason = "paused"
-		} else {
-			v.Coverage.Withheld++
-		}
-		v.Coverage.Total++
-		v.Excluded = append(v.Excluded, CoverageExclusion{ID: identity, Reason: reason})
-		out[id] = v
-	}
-	return out, inventory.Err()
+	return out, rows.Err()
 }

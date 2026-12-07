@@ -28,7 +28,8 @@ func TestNetworkDashboardCanonicalFirstWindow(t *testing.T) {
 	current := fixtureResult(t, s, intakeSecond)
 	completeIntakeFixture(t, s, source, held, false, now)
 	completeIntakeFixture(t, s, source, current, false, now)
-	completeIntakeFixture(t, s, add("two"), fixtureResult(t, s, intakeSecond+"#alias"), false, now)
+	second := add("two")
+	completeIntakeFixture(t, s, second, fixtureResult(t, s, intakeSecond+"#alias"), false, now)
 	exec := func(query string, args ...any) {
 		t.Helper()
 		if _, err := s.db.Exec(query, args...); err != nil {
@@ -46,11 +47,17 @@ func TestNetworkDashboardCanonicalFirstWindow(t *testing.T) {
 		}
 	}
 	check(2, 1, 1)
+	// Another live source may retain the same detached identity after it
+	// withdraws its own alias. It must still contribute only once.
+	exec(`INSERT INTO network_entry_intake(source_id,identity,raw_hash,created,expires)
+		SELECT ?,identity,raw_hash,created,expires FROM network_entry_intake WHERE source_id=? AND identity=?`,
+		second, source, held.Items[0].Identity)
+	check(2, 1, 1)
 	// Same policy and same active/retained members with either query plan.
 	// These disabled-source rows account for old private data on an upgrade.
 	assertPlan := func(want string) {
 		t.Helper()
-		got, err := networkCoverageExclusions(ctx, s.reader(), stamp)
+		got, err := networkCoverageQueryPrefix(ctx, s.reader(), stamp)
 		if err != nil || got != want {
 			t.Fatalf("unexpected coverage plan: %v", err)
 		}

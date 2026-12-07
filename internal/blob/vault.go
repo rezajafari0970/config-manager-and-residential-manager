@@ -217,9 +217,9 @@ func (v *Vault) Open(hash string) (io.ReadCloser, error) {
 	if !validHash(hash) {
 		return nil, os.ErrNotExist
 	}
-	v.mu.Lock()
+	// Opening an immutable inode needs no publication pin. Atomic replacement or
+	// unlink may change the next open, but cannot change an open descriptor.
 	f, err := os.Open(v.path(hash))
-	v.mu.Unlock()
 	if err != nil {
 		return nil, err
 	}
@@ -237,6 +237,7 @@ func (v *Vault) decode(r io.Reader, w io.Writer, expected string) error {
 	}
 	hash := sha256.New()
 	var sequence uint64
+	var chunk []byte
 	for {
 		var length [4]byte
 		if _, err := io.ReadFull(r, length[:]); err != nil {
@@ -246,11 +247,14 @@ func (v *Vault) decode(r io.Reader, w io.Writer, expected string) error {
 		if size < uint32(v.aead.Overhead()) || size > chunkSize+uint32(v.aead.Overhead()) {
 			return errors.New("invalid blob chunk")
 		}
-		data := make([]byte, size)
-		if _, err := io.ReadFull(r, data); err != nil {
+		if cap(chunk) < int(size) {
+			chunk = make([]byte, size)
+		}
+		chunk = chunk[:size]
+		if _, err := io.ReadFull(r, chunk); err != nil {
 			return mandatoryReadError(err)
 		}
-		plain, err := v.aead.Open(nil, nonce(header[4:], sequence), data, header)
+		plain, err := v.aead.Open(chunk[:0], nonce(header[4:], sequence), chunk, header)
 		sequence++
 		if err != nil {
 			return mandatoryReadError(err)

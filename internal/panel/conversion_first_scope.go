@@ -106,6 +106,8 @@ func (s *Store) ensureConversionReadyQueue() error {
 	}
 	defer tx.Rollback()
 	_, err = tx.Exec(`CREATE INDEX IF NOT EXISTS conversion_excluded_raw ON input_exclusions(hash);
+ CREATE INDEX IF NOT EXISTS conversion_infrastructure_retry ON conversion_results(tested,hash)
+ WHERE core='blocked' AND connection='not_run' AND code='probe_infrastructure_error';
  CREATE TABLE IF NOT EXISTS conversion_ready_queue(
  hash TEXT PRIMARY KEY REFERENCES conversion_jobs(hash) ON DELETE CASCADE,
  kind TEXT NOT NULL,size INTEGER NOT NULL) WITHOUT ROWID;

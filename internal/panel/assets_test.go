@@ -59,6 +59,18 @@ func TestBrowserAssetCachingAcrossReleases(t *testing.T) {
 	if page.Code != 200 || page.Header().Get("Cache-Control") != "no-store" || !strings.Contains(page.Body.String(), panelAssets.base()+"/app.js") {
 		t.Fatal("management page should be fresh and reference the current bundle")
 	}
+	for _, feature := range []string{"input", "output", "datacenter", "egress", "setting"} {
+		page := get("/"+feature, "").Body.String()
+		if strings.Count(page, `rel="modulepreload"`) != 3 {
+			t.Fatalf("unexpected module preloads in %s", feature)
+		}
+		for _, module := range []string{"core", "poll", feature} {
+			link := `rel="modulepreload" href="` + panelAssets.base() + "/" + module + `.js"`
+			if !strings.Contains(page, link) {
+				t.Fatalf("%s did not preload %s", feature, module)
+			}
+		}
+	}
 	for name, asset := range panelAssets.files {
 		canonical := panelAssets.base() + "/" + name
 		w := get(canonical, "")

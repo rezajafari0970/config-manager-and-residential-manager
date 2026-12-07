@@ -127,7 +127,8 @@ func (s *Store) exportExitCountries(ctx context.Context, q readQuerier, candidat
 	records := map[string][]networkclass.ExitObservation{}
 	ips := map[netip.Addr]bool{}
 	for rows.Next() {
-		var h, candidate, metadata, evidence, labels, status string
+		var h, candidate, evidence, labels, status string
+		var metadata []byte
 		var ipv6 bool
 		var tested, until int64
 		target := []any{&h, &candidate, &tested, &until, &metadata}
@@ -140,23 +141,11 @@ func (s *Store) exportExitCountries(ctx context.Context, q readQuerier, candidat
 		if candidate == "" || candidate != candidates[h] {
 			continue
 		}
-		var receipt struct {
-			Pipeline  string            `json:"pipeline"`
-			Tested    int64             `json:"tested"`
-			Raw       string            `json:"raw_sha256"`
-			Candidate string            `json:"candidate_sha256"`
-			Runtime   string            `json:"runtime_sha256"`
-			Checks    map[string]string `json:"checks"`
-		}
-		if json.Unmarshal([]byte(metadata), &receipt) != nil || receipt.Raw != h || receipt.Candidate != candidate || receipt.Runtime != candidate ||
-			receipt.Pipeline != convert.Version || receipt.Tested < tested || receipt.Tested >= until {
+		proof := s.networkProofs.fromBytes(metadata)
+		if proof.raw != h || proof.candidate != candidate || proof.tested < tested || proof.tested >= until || len(proof.exitRows) < 2 {
 			continue
 		}
-		observed, ok := networkclass.ParseExitChecks(receipt.Checks)
-		if !ok {
-			continue
-		}
-		observed = scope.observations(observed, evidence, labels, status, ipv6)
+		observed := scope.observations(proof.exitRows, evidence, labels, status, ipv6)
 		if len(observed) < 2 {
 			continue
 		}

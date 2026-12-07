@@ -238,7 +238,7 @@ func TestEgressExpiredHoldsStayOutOfResidentialRenewalCounts(t *testing.T) {
 	check(0, 0, 0, 1, 1, 1, 1)
 }
 
-func TestInventoryCountsReadWorkOnceAndUsePartialIndex(t *testing.T) {
+func TestInventoryCountsUseKeyedWorkAndPartialIndex(t *testing.T) {
 	s := testStore(t)
 	ctx := context.Background()
 	frozen, err := freezeEgress(ctx, s.db)
@@ -261,7 +261,8 @@ func TestInventoryCountsReadWorkOnceAndUsePartialIndex(t *testing.T) {
 	}
 	defer rows.Close()
 	var scopeScans int
-	var sparsePartial, keyedWork bool
+	correlated := map[int]bool{}
+	var sparsePartial, keyedWork, scannedJobs bool
 	for rows.Next() {
 		var id, p, n int
 		var detail string
@@ -273,14 +274,18 @@ func TestInventoryCountsReadWorkOnceAndUsePartialIndex(t *testing.T) {
 			scopeScans++
 		case strings.Contains(detail, "USING INDEX egress_partial"):
 			sparsePartial = true
-		case strings.HasPrefix(detail, "SEARCH w ") && strings.Contains(detail, "(hash=?)"):
+		case strings.HasPrefix(detail, "CORRELATED SCALAR SUBQUERY"):
+			correlated[id] = true
+		case correlated[p] && strings.HasPrefix(detail, "SEARCH j ") && strings.Contains(detail, "(hash=?)"):
 			keyedWork = true
+		case detail == "SCAN j" || strings.HasPrefix(detail, "SCAN j "):
+			scannedJobs = true
 		}
 	}
 	if err := rows.Err(); err != nil {
 		t.Fatal(err)
 	}
-	if scopeScans != 2 || !sparsePartial || !keyedWork {
-		t.Fatalf("inventory/work scans=%d partial route index=%t work lookup=%t", scopeScans, sparsePartial, keyedWork)
+	if scopeScans != 1 || !sparsePartial || !keyedWork || scannedJobs {
+		t.Fatalf("inventory scope scans=%d partial route index=%t work lookup=%t full job scan=%t", scopeScans, sparsePartial, keyedWork, scannedJobs)
 	}
 }

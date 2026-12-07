@@ -13,20 +13,18 @@ type egressInventoryCounts struct {
 	enabled                                                bool
 }
 
-// Project hash keys before joining. A work lookup otherwise expands the full
-// eligibility expression once per bucket or copies archived reports into the
-// temporary relation. Partial routes already have a sparse expression index.
+// Test work membership by the inventory row's hash. Paused and actively leased
+// rows already have a queue bucket, regardless of work eligibility.
+// Partial routes have a sparse expression index.
 // Keep the display of due work in sync with the dispatcher's deadline and
 // network-hold checks, using the presentation snapshot's fixed timestamp.
-var egressInventoryCountsSQL = `SELECT * FROM (WITH work(hash) AS MATERIALIZED (
- SELECT hash FROM egress_work
-), present(hash) AS MATERIALIZED (
+var egressInventoryCountsSQL = `SELECT * FROM (WITH present(hash) AS MATERIALIZED (
  SELECT u.hash FROM (SELECT DISTINCT artifact_id FROM memberships) m
  CROSS JOIN egress_unique u ON u.identity=m.artifact_id
 )
 SELECT egress_jobs.state,CASE WHEN egress_jobs.paused!=0 THEN 'paused'
  WHEN egress_jobs.token!='' AND egress_jobs.lease_until>?1 THEN 'running'
- WHEN w.hash IS NULL THEN 'cached'
+ WHEN NOT EXISTS(SELECT 1 FROM egress_work w WHERE w.hash=egress_jobs.hash) THEN 'cached'
  WHEN (SELECT enabled FROM egress_settings WHERE id=1)=0 THEN 'paused'
  WHEN ` + strings.ReplaceAll(egressClaimDue, ":claim_now", "?1") + ` THEN 'due'
  ELSE 'scheduled' END AS bucket,
@@ -34,9 +32,10 @@ SELECT egress_jobs.state,CASE WHEN egress_jobs.paused!=0 THEN 'paused'
  count(*) FILTER(WHERE egress_jobs.ever_accepted=1),
  count(*) FILTER(WHERE p.hash IS NULL),count(*) FILTER(WHERE p.hash IS NULL AND egress_jobs.ever_accepted=1),
  count(*) FILTER(WHERE egress_jobs.hash IN(SELECT hash FROM egress_jobs INDEXED BY egress_partial WHERE json_extract(decision,'$.route')='PARTIAL_DIFFERENCE')),
- count(*) FILTER(WHERE egress_jobs.paused=0 AND w.hash IS NOT NULL AND egress_jobs.token!='' AND egress_jobs.lease_until<=?1),
+ count(*) FILTER(WHERE egress_jobs.paused=0 AND egress_jobs.token!='' AND egress_jobs.lease_until<=?1
+ AND EXISTS(SELECT 1 FROM egress_work w WHERE w.hash=egress_jobs.hash)),
  (SELECT enabled FROM egress_settings WHERE id=1)
- FROM egress_inventory egress_jobs LEFT JOIN work w ON w.hash=egress_jobs.hash LEFT JOIN present p ON p.hash=egress_jobs.hash
+ FROM egress_inventory egress_jobs LEFT JOIN present p ON p.hash=egress_jobs.hash
  GROUP BY egress_jobs.state,bucket)`
 
 func readEgressInventoryCounts(ctx context.Context, q databaseQuery) (egressInventoryCounts, error) {

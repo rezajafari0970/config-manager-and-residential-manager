@@ -167,6 +167,20 @@ func TestExportExitCountryBoundToReceiptAndValidity(t *testing.T) {
 	if err := s.db.QueryRow("SELECT e.metadata,r.tested,r.valid_until FROM conversion_evidence e JOIN conversion_results r ON r.hash=e.hash WHERE r.hash=?", job.Hash).Scan(&original, &tested, &until); err != nil {
 		t.Fatal(err)
 	}
+	// The SQL result binds the export to the passing code even when older
+	// receipt metadata lacks a service code. Datacenter service proof also
+	// requires that code inside its evidence; sharing a cache cannot grant it.
+	hashes, _ := json.Marshal([]string{job.Hash})
+	for _, code := range []any{nil, "legacy", 7} {
+		if _, err := s.db.Exec("UPDATE conversion_evidence SET metadata=json_set(?, '$.code', ?) WHERE hash=?", original, code, job.Hash); err != nil {
+			t.Fatal(err)
+		}
+		check("DE")
+		receipts, err := s.networkReceipts(ctx, s.reader(), string(hashes))
+		if err != nil || len(receipts) != 0 {
+			t.Fatal("legacy country evidence admitted as service proof", err)
+		}
+	}
 	for _, tc := range []struct {
 		field string
 		value any

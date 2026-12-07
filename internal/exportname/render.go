@@ -80,8 +80,11 @@ func renderJSON(raw []byte, label string) ([]byte, error) {
 	raw = bytes.TrimSpace(bytes.TrimPrefix(raw, []byte("\xef\xbb\xbf")))
 	if !json.Valid(raw) {
 		raw = repair.StripTrailingCommas(raw)
+		if !json.Valid(raw) {
+			return nil, errors.New("invalid export JSON object")
+		}
 	}
-	if len(raw) == 0 || raw[0] != '{' || !json.Valid(raw) {
+	if len(raw) == 0 || raw[0] != '{' {
 		return nil, errors.New("invalid export JSON object")
 	}
 	// Xray outbounds use "protocol", and sing-box outbounds/endpoints use
@@ -118,6 +121,15 @@ func setVMessName(raw []byte, label string) ([]byte, error) {
 	return setJSONField(raw, "ps", label, "name", "test_name")
 }
 
+// The decoder owns the input buffer. Only the exact span of each value is
+// needed to splice a label; storing a RawMessage copies whole outbound arrays.
+type exportValueLength int
+
+func (n *exportValueLength) UnmarshalJSON(b []byte) error {
+	*n = exportValueLength(len(b))
+	return nil
+}
+
 // Replace a top-level metadata value without decoding/re-encoding any
 // connection options, including numeric values and nested fields of that name.
 func setJSONField(raw []byte, field, value string, aliases ...string) ([]byte, error) {
@@ -136,19 +148,19 @@ func setJSONField(raw []byte, field, value string, aliases ...string) ([]byte, e
 	type span struct{ start, end int }
 	var fields []span
 	foundCanonical := false
+	var length exportValueLength
 	for d.More() {
 		token, err := d.Token()
 		if err != nil {
 			return nil, err
 		}
 		key, _ := token.(string)
-		var original json.RawMessage
-		if err := d.Decode(&original); err != nil {
+		if err := d.Decode(&length); err != nil {
 			return nil, err
 		}
 		if strings.EqualFold(key, field) || slices.Contains(aliases, strings.ToLower(key)) {
 			end := int(d.InputOffset())
-			fields = append(fields, span{end - len(original), end})
+			fields = append(fields, span{end - int(length), end})
 			if key == field {
 				foundCanonical = true
 			}

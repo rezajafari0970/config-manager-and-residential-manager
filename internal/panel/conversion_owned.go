@@ -35,10 +35,14 @@ relevant(hash) AS MATERIALIZED (
 ` + conversionScopedExclusions
 }
 
-const currentConversionMember = `EXISTS(SELECT 1 FROM memberships m CROSS JOIN sources s ON s.id=m.source_id AND s.enabled=1 CROSS JOIN artifacts a ON a.id=m.artifact_id
- WHERE m.raw_hash=(SELECT hash FROM target) AND a.expires>CAST(unixepoch('subsec')*1000 AS INTEGER)
- AND NOT EXISTS(SELECT 1 FROM config_controls cc WHERE cc.id=a.id AND cc.expires>CAST(unixepoch('subsec')*1000 AS INTEGER))
+var currentConversionMember = currentConversionMemberAt("CAST(unixepoch('subsec')*1000 AS INTEGER)")
+
+func currentConversionMemberAt(stamp string) string {
+	return `EXISTS(SELECT 1 FROM memberships m CROSS JOIN sources s ON s.id=m.source_id AND s.enabled=1 CROSS JOIN artifacts a ON a.id=m.artifact_id
+ WHERE m.raw_hash=(SELECT hash FROM target) AND a.expires>` + stamp + `
+ AND NOT EXISTS(SELECT 1 FROM config_controls cc WHERE cc.id=a.id AND cc.expires>` + stamp + `)
  AND m.raw_hash NOT IN (SELECT hash FROM blocked) AND m.artifact_id NOT IN (SELECT id FROM blocked_id))`
+}
 
 // Match conversion_work_inputs, including the exact retained representative
 // during a live lease or after all current sources withdraw the identity.

@@ -15,7 +15,7 @@ func TestScopedStateKeepsSummaryWithoutUnrelatedPayloads(t *testing.T) {
 		t.Fatal(e)
 	}
 	h := app.Handler()
-	for _, view := range []string{"", "input", "summary", "invalid"} {
+	for _, view := range []string{"", "input", "summary", "summary&fields=header", "invalid"} {
 		r := exportRequest(t, h, "GET", app.origin+"/api/state?view="+view)
 		if view == "invalid" {
 			if r.Code != 422 {
@@ -35,7 +35,14 @@ func TestScopedStateKeepsSummaryWithoutUnrelatedPayloads(t *testing.T) {
 		if v.Stats["sources"] != 3 {
 			t.Fatal("summary lost sources", v.Stats)
 		}
-		if view == "summary" && (len(v.Sources) != 0 || len(v.Outputs) != 0 || len(v.Conversions) != 0) {
+		if view == "summary&fields=header" {
+			if len(v.Stats) != 3 || v.Stats["configs"] != 7 || v.Stats["fetching"] != 0 {
+				t.Fatal("inaccurate header counters", v.Stats)
+			}
+		} else if _, ok := v.Stats["bytes"]; !ok {
+			t.Fatal("default state lost its full stats", view, v.Stats)
+		}
+		if (view == "summary" || view == "summary&fields=header") && (len(v.Sources) != 0 || len(v.Outputs) != 0 || len(v.Conversions) != 0) {
 			t.Fatal("summary performed unrelated feature work")
 		}
 		if view == "input" && (len(v.Sources) != 3 || len(v.Outputs) != 0 || len(v.Conversions) != 3) {

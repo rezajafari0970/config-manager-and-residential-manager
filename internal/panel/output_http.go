@@ -128,7 +128,7 @@ func (s *Server) tryVerifiedRaw(w http.ResponseWriter, r *http.Request, scope ra
 		return true
 	}
 	defer spool.Close()
-	writer := io.MultiWriter(spool.file, spool.digest)
+	writer := spool.writer
 	size := 0
 	var singleFilename string
 	delivered := make([]networkEntry, 0, len(entries))
@@ -159,7 +159,7 @@ func (s *Server) tryVerifiedRaw(w http.ResponseWriter, r *http.Request, scope ra
 			singleFilename = rawExportFilename(b, n.ExportCountry)
 		}
 		if len(delivered) > 0 {
-			if _, err = writer.Write([]byte{'\n'}); err != nil {
+			if _, err = writer.Write(exportLineBreak); err != nil {
 				failure(w, err)
 				return true
 			}
@@ -181,7 +181,7 @@ func (s *Server) tryVerifiedRaw(w http.ResponseWriter, r *http.Request, scope ra
 		return true
 	}
 	if scope.axis != "" {
-		if _, err = writer.Write([]byte{'\n'}); err != nil {
+		if _, err = writer.Write(exportLineBreak); err != nil {
 			failure(w, err)
 			return true
 		}

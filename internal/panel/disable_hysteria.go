@@ -8,6 +8,30 @@ import (
 	"github.com/rezajafari0970/config-manager-and-residential-manager/internal/protocolpolicy"
 )
 
+// Inventory rows come from currently owned inputs, first arrivals, accepted
+// jobs or quarantined identities. Start from those indexed collections; the
+// inventory view still decides eligibility. Both raw and candidate hashes
+// must use the same validated rows.
+const protocolInventoryCTE = `WITH candidates(hash) AS MATERIALIZED (` + egressInventoryCandidates + `), live_inventory AS MATERIALIZED (
+ SELECT i.hash,i.kind,i.candidate_hash FROM candidates c CROSS JOIN egress_inventory i ON i.hash=c.hash
+)`
+
+const protocolReferenceQuery = protocolInventoryCTE + `
+SELECT hash,max(kind),max(previously_disabled) FROM (
+ SELECT refs.*,0 AS previously_disabled FROM (SELECT hash,kind FROM artifacts
+ UNION ALL SELECT raw_hash,kind FROM memberships
+ UNION ALL SELECT i.raw_hash,'' FROM network_entry_intake i LEFT JOIN network_entry_profiles p ON p.identity=i.identity WHERE coalesce(p.parsed,0)=0 AND i.expires>` + networkIntakeClock + `
+ UNION ALL SELECT hash,kind FROM staged
+ UNION ALL SELECT hash,kind FROM live_inventory
+ UNION ALL SELECT candidate_hash,'' FROM live_inventory WHERE candidate_hash!=''
+ UNION ALL SELECT candidate_hash,'' FROM repairs WHERE candidate_hash!=''
+ UNION ALL SELECT candidate_hash,'' FROM template_preparations WHERE candidate_hash!=''
+ UNION ALL SELECT candidate_hash,'' FROM conversion_results WHERE candidate_hash!=''
+ UNION ALL SELECT candidate_hash,'' FROM conversion_receipts WHERE valid_until>CAST(unixepoch('subsec')*1000 AS INTEGER)
+ ) AS refs
+ UNION ALL SELECT hash,'',1 FROM egress_jobs WHERE reason='protocol_disabled' AND state!='DELETED'
+ ) WHERE hash!='' GROUP BY hash`
+
 // Reconcile before any API or worker is admitted. Scan only referenced immutable
 // inputs and derived candidates, including Residential identities without a source.
 // Mixed subscription archives are sanitized separately before this pass.
@@ -17,20 +41,7 @@ func (s *Store) reconcileDisabledProtocols() error {
 		return err
 	}
 	defer tx.Rollback()
-	rows, err := tx.Query(`SELECT hash,max(kind),max(previously_disabled) FROM (
- SELECT refs.*,0 AS previously_disabled FROM (SELECT hash,kind FROM artifacts
- UNION ALL SELECT raw_hash,kind FROM memberships
- UNION ALL SELECT i.raw_hash,'' FROM network_entry_intake i LEFT JOIN network_entry_profiles p ON p.identity=i.identity WHERE coalesce(p.parsed,0)=0 AND i.expires>` + networkIntakeClock + `
- UNION ALL SELECT hash,kind FROM staged
- UNION ALL SELECT hash,kind FROM egress_inventory
- UNION ALL SELECT candidate_hash,'' FROM egress_inventory WHERE candidate_hash!=''
- UNION ALL SELECT candidate_hash,'' FROM repairs WHERE candidate_hash!=''
- UNION ALL SELECT candidate_hash,'' FROM template_preparations WHERE candidate_hash!=''
- UNION ALL SELECT candidate_hash,'' FROM conversion_results WHERE candidate_hash!=''
- UNION ALL SELECT candidate_hash,'' FROM conversion_receipts WHERE valid_until>CAST(unixepoch('subsec')*1000 AS INTEGER)
- ) AS refs
- UNION ALL SELECT hash,'',1 FROM egress_jobs WHERE reason='protocol_disabled' AND state!='DELETED'
- ) WHERE hash!='' GROUP BY hash`)
+	rows, err := tx.Query(protocolReferenceQuery)
 	if err != nil {
 		return err
 	}
