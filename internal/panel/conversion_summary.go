@@ -42,14 +42,20 @@ func (s *Store) SourceConversionSummaries(ctx context.Context, sources []Source)
 	q = strings.Replace(q, " SELECT ", " SELECT m.source_id,r.version AS result_version,r.rule AS result_rule,", 1)
 	q = strings.Replace(q, "PARTITION BY a.id", "PARTITION BY m.source_id,a.id", 1)
 	marks := make([]string, len(sources))
-	args := conversionQueryArgs(now)
+	sourceIDs := make([]any, len(sources))
 	for i, source := range sources {
 		marks[i] = "?"
-		args = append(args, source.ID)
+		sourceIDs[i] = source.ID
 		out[source.ID] = SourceConversionSummary{}
 		seen[source.ID] = map[string]bool{}
 	}
-	q = strings.Replace(q, "/* source filter */", "AND m.source_id IN ("+strings.Join(marks, ",")+")", 1)
+	sourceFilter := "m.source_id IN (" + strings.Join(marks, ",") + ")"
+	q = strings.Replace(q, "/* source filter */", "AND "+sourceFilter, 1)
+	// Preserve per-source ranking, but restrict policy checks to the union of
+	// those sources' partitions and their historical ownership aliases.
+	q = scopeConversionQuery(q, "SELECT DISTINCT m.artifact_id FROM memberships m WHERE "+sourceFilter)
+	args := append(sourceIDs, conversionQueryArgs(now)...)
+	args = append(args, sourceIDs...)
 	q += ` SELECT source_id,id,coalesce(result_version,''),coalesce(result_rule,''),coalesce(state,'queued'),coalesce(code,''),coalesce(available,0),coalesce(connection,''),coalesce(valid_until,0),coalesce((SELECT candidate_hash FROM template_preparations p WHERE p.hash=choices.raw_hash AND p.version='` + convert.Version + `'),''),coalesce((SELECT engine FROM template_preparations p WHERE p.hash=choices.raw_hash AND p.version='` + convert.Version + `'),''),coalesce((SELECT code FROM template_preparations p WHERE p.hash=choices.raw_hash AND p.version='` + convert.Version + `'),'')  ,coalesce(core,'not_run'),coalesce(tested,0),coalesce(candidate_hash,'') FROM choices WHERE choice=1`
 	rows, err := s.read(ctx).QueryContext(ctx, q, args...)
 	if err != nil {
@@ -111,10 +117,7 @@ func (s *Store) SourceConversionSummaries(ctx context.Context, sources []Source)
 	rows.Close()
 	// Enumerate the same current inventory shown on each source card, including
 	// paused and safety-gated members. Never silently count those as pending.
-	inventoryArgs := []any{now, now}
-	for _, source := range sources {
-		inventoryArgs = append(inventoryArgs, source.ID)
-	}
+	inventoryArgs := append([]any{now, now}, sourceIDs...)
 	inventory, err := s.read(ctx).QueryContext(ctx, `SELECT m.source_id,m.artifact_id,(s.enabled=0 OR EXISTS(SELECT 1 FROM config_controls c WHERE c.id=a.id AND c.expires>?)) FROM memberships m JOIN artifacts a ON a.id=m.artifact_id JOIN sources s ON s.id=m.source_id WHERE a.expires>? AND m.source_id IN (`+strings.Join(marks, ",")+`) ORDER BY m.source_id,m.artifact_id`, inventoryArgs...)
 	if err != nil {
 		return nil, err

@@ -9,7 +9,6 @@ import (
 	"github.com/rezajafari0970/config-manager-and-residential-manager/internal/collect"
 	"html/template"
 	"io"
-	"io/fs"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -96,11 +95,7 @@ func decode(r *http.Request, v any) error {
 }
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
-	static, _ := fs.Sub(assets, "web")
-	files := http.StripPrefix("/assets/", http.FileServer(http.FS(static)))
-	for _, asset := range []string{"style.css", "datacenter.js", "egress.js", "egress-countries.js", "egress-health.js", "egress-evidence.js", "egress-accounting.js", "egress-profiles.js", "egress-rescan.js", "egress-stats.js", "auto-policy.js", "app.js", "core.js", "poll.js", "settings-form.js", "input.js", "source-status.js", "output.js", "setting.js", "actions.js", "diagnostics.js", "repairs.js", "Vazirmatn.woff2"} {
-		mux.Handle("GET /assets/"+asset, files)
-	}
+	panelAssets.register(mux)
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
 		if s.store.Ping(r.Context()) != nil {
 			http.Error(w, "unavailable", 503)
@@ -131,7 +126,7 @@ func (s *Server) Handler() http.Handler {
 				http.SetCookie(w, &http.Cookie{Name: s.cookieName(), Value: token, Path: "/", Secure: s.secure, HttpOnly: true, SameSite: http.SameSiteStrictMode, Expires: time.Now().Add(365 * 24 * time.Hour)})
 			}
 			w.Header().Set("Content-Type", "text/html; charset=utf-8")
-			_ = s.template.Execute(w, map[string]string{"Page": page, "CSRF": s.csrf(token)})
+			_ = s.template.Execute(w, map[string]string{"Page": page, "CSRF": s.csrf(token), "AssetBase": panelAssets.base()})
 		})
 	}
 	mux.HandleFunc("GET /api/state", s.state)

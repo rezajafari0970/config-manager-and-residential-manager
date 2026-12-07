@@ -46,6 +46,17 @@ func TestConversionSyncBulkOwnershipAndRetainedProof(t *testing.T) {
 	if err = syncConversions(ctx, tx); err != nil {
 		t.Fatal(err)
 	}
+	// Compare every projected hash, type and size in both directions. The
+	// production rebuild shares the veto sets across current and retained inputs.
+	var missing, extra int
+	if err := tx.QueryRowContext(ctx, `SELECT
+ (SELECT count(*) FROM (SELECT * FROM conversion_work_inputs EXCEPT SELECT * FROM temp.conversion_sync_inputs)),
+ (SELECT count(*) FROM (SELECT * FROM temp.conversion_sync_inputs EXCEPT SELECT * FROM conversion_work_inputs))`).Scan(&missing, &extra); err != nil {
+		t.Fatal(err)
+	}
+	if missing != 0 || extra != 0 {
+		t.Fatalf("bulk ownership delta: missing=%d extra=%d", missing, extra)
+	}
 	if err = tx.Commit(); err != nil {
 		t.Fatal(err)
 	}

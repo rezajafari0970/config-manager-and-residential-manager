@@ -80,12 +80,12 @@ func networkIngressCoverage(ctx context.Context, q readQuerier) (networkEntryPro
  SELECT a.id, max(CASE WHEN `+networkEntryActiveControls+` AND m.raw_hash NOT IN (SELECT hash FROM blocked)
  AND a.id NOT IN (SELECT id FROM blocked_id) THEN 1 ELSE 0 END) AS eligible`+
 		networkEntryOwners+` GROUP BY a.id), detached AS MATERIALIZED (
- SELECT i.identity,coalesce(f.first_assessed,max(p.parsed),0) AS first_assessed FROM network_entry_intake i
- JOIN sources s ON s.id=i.source_id AND s.enabled=1 LEFT JOIN network_entry_profiles p ON p.identity=i.identity
- LEFT JOIN network_entry_first_assessments f ON f.fingerprint=unhex(i.identity)
+ SELECT DISTINCT i.identity FROM network_entry_intake i
+ JOIN sources s ON s.id=i.source_id AND s.enabled=1
  WHERE i.expires>?1 AND `+networkIntakeReadControls+` AND i.raw_hash NOT IN (SELECT hash FROM blocked) AND i.identity NOT IN (SELECT id FROM blocked_id)
- AND NOT EXISTS(SELECT 1 FROM members WHERE members.id=i.identity AND members.eligible)
- GROUP BY i.identity), current_entries AS (
+ AND NOT EXISTS(SELECT 1 FROM members WHERE members.id=i.identity AND members.eligible)), detached_first AS (
+ SELECT coalesce(f.first_assessed,(SELECT p.parsed FROM network_entry_profiles p WHERE p.identity=d.identity),0) AS first_assessed
+ FROM detached d LEFT JOIN network_entry_first_assessments f ON f.fingerprint=unhex(d.identity)), current_entries AS (
  SELECT m.eligible,coalesce(f.first_assessed,p.parsed,0) AS first_assessed,p.parsed,p.reason,p.checked,p.expires
  FROM members m LEFT JOIN network_entry_profiles p ON p.identity=m.id
  LEFT JOIN network_entry_first_assessments f ON f.fingerprint=unhex(m.id))
@@ -94,9 +94,9 @@ func networkIngressCoverage(ctx context.Context, q readQuerier) (networkEntryPro
  count(*) FILTER(WHERE eligible AND parsed>0 AND reason='endpoint_unresolved'),
  count(*) FILTER(WHERE eligible AND first_assessed>0 AND (coalesce(parsed,0)=0 OR
   (reason!='endpoint_unresolved' AND (checked=0 OR expires<=?1 OR reason IN `+incompleteNetworkMetadata+`))))
-  , (SELECT count(*) FROM detached WHERE first_assessed=0), (SELECT count(*) FROM detached WHERE first_assessed>0),
+  , (SELECT count(*) FROM detached_first WHERE first_assessed=0), (SELECT count(*) FROM detached_first WHERE first_assessed>0),
  count(*) FILTER(WHERE eligible AND first_assessed>?2 AND first_assessed<=?1)
- + (SELECT count(*) FROM detached WHERE first_assessed>?2 AND first_assessed<=?1)
+ + (SELECT count(*) FROM detached_first WHERE first_assessed>?2 AND first_assessed<=?1)
  FROM current_entries`, stamp, stamp-(5*time.Minute).Milliseconds()).Scan(&p.Total, &p.Eligible, &p.Assessed, &p.Unsupported, &p.MetadataPending, &p.RetainedPending, &p.RetainedAssessed, &p.RecentFirstAssessments)
 	p.Excluded = p.Total - p.Eligible
 	p.Pending = p.Eligible - p.Assessed

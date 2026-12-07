@@ -124,3 +124,38 @@ func TestCollectorLargeFastResponseSurvivesSlowStorage(t *testing.T) {
 	}
 	t.Fatal("collector never completed")
 }
+
+func TestStageBatchPreservesFirstIdentityAndLastRepair(t *testing.T) {
+	s := testStore(t)
+	ctx := context.Background()
+	id, err := s.Save(ctx, "", 0, testSource())
+	if err != nil {
+		t.Fatal(err)
+	}
+	job := claimOne(t, s, id)
+	samples := acquisitionResult(t, s, "vless://synthetic@vpn.example:443#one", "vless://synthetic@vpn.example:443#two").Items
+	first, other := samples[0], samples[1]
+	if first.Identity != other.Identity || first.Hash == other.Hash {
+		t.Fatal("invalid fixture")
+	}
+	first.Repair.Version, first.Repair.Status = "fixture", "unchanged"
+	other.Repair.Version, other.Repair.Status = "fixture", "unverified"
+	last := first
+	last.Repair.Status = "blocked"
+	if n, err := s.StageBatch(ctx, job, nil); err != nil || n != 0 {
+		t.Fatal(n, err)
+	}
+	if n, err := s.StageBatch(ctx, job, []collect.Item{first, other, last}); err != nil || n != 1 {
+		t.Fatal(n, err)
+	}
+	var selected string
+	if err := s.db.QueryRow("SELECT hash FROM staged WHERE token=? AND identity=?", job.Token, first.Identity).Scan(&selected); err != nil || selected != first.Hash {
+		t.Fatal(selected, err)
+	}
+	for hash, want := range map[string]string{first.Hash: "blocked", other.Hash: "unverified"} {
+		var got string
+		if err := s.db.QueryRow("SELECT status FROM repairs WHERE raw_hash=?", hash).Scan(&got); err != nil || got != want {
+			t.Fatal(got, err)
+		}
+	}
+}

@@ -78,3 +78,45 @@ func TestSmallSourceDeltaMatchesAuthoritativeFullSync(t *testing.T) {
 		}
 	}
 }
+
+func TestSourceDeltaVetoesEveryAliasOfBlockedRaw(t *testing.T) {
+	s := testStore(t)
+	ctx := context.Background()
+	a, b := sourceURI(351)+"-A", sourceURI(351)+"-B"
+	sourceA, _ := newExportSource(t, s, "delta-a", a, sourceURI(352))
+	sourceB, _ := newExportSource(t, s, "delta-b", b)
+	if _, err := s.db.Exec(`INSERT INTO input_exclusions(identity,at,hash,manual)
+ SELECT 'separate-fixture-identity',1,raw_hash,0 FROM memberships WHERE source_id=?`, sourceB); err != nil {
+		t.Fatal(err)
+	}
+	for _, padding := range []int{0, 1100} {
+		tx, err := s.db.BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		func() {
+			defer tx.Rollback()
+			if err := conversionAffected(ctx, tx, sourceA); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := tx.ExecContext(ctx, `WITH RECURSIVE n(i) AS (
+ SELECT 1 WHERE ?1>0 UNION ALL SELECT i+1 FROM n WHERE i<?1)
+ INSERT INTO temp.conversion_affected SELECT printf('missing-%04d',i) FROM n`, padding); err != nil {
+				t.Fatal(err)
+			}
+			ok, err := syncConversionAffected(ctx, tx, sourceA)
+			if err != nil || !ok {
+				t.Fatal(ok, err)
+			}
+			var want, missing, extra int
+			err = tx.QueryRowContext(ctx, `WITH reference AS MATERIALIZED (
+ SELECT hash,kind,size FROM conversion_work_inputs WHERE hash IN (SELECT hash FROM temp.conversion_affected))
+ SELECT (SELECT count(*) FROM reference),
+ (SELECT count(*) FROM (SELECT * FROM reference EXCEPT SELECT * FROM temp.conversion_delta_live)),
+ (SELECT count(*) FROM (SELECT * FROM temp.conversion_delta_live EXCEPT SELECT * FROM reference))`).Scan(&want, &missing, &extra)
+			if err != nil || want != 1 || missing != 0 || extra != 0 {
+				t.Fatal("scope mismatch", padding, want, missing, extra, err)
+			}
+		}()
+	}
+}

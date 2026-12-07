@@ -11,12 +11,31 @@ import (
 	"go.yaml.in/yaml/v3"
 )
 
-var clashProfileList = regexp.MustCompile(`(?mi)(?:^|[{,])[\t ]*["']?(?:proxies|payload)["']?[\t ]*:`)
+var clashProfileKey = regexp.MustCompile(`(?i)^[\t ]*["']?(?:proxies|payload)["']?[\t ]*:`)
+
+// The YAML keys can begin only at a line or flow-map boundary. Skip the
+// interiors of long share URIs and encoded bodies with a byte search.
+func hasClashProfileList(raw []byte) bool {
+	for len(raw) > 0 {
+		switch raw[0] {
+		case 'p', 'P', ' ', '\t', '"', '\'':
+			if clashProfileKey.Match(raw) {
+				return true
+			}
+		}
+		next := bytes.IndexAny(raw, "\n{,")
+		if next < 0 {
+			break
+		}
+		raw = raw[next+1:]
+	}
+	return false
+}
 
 // Clash YAML is not an intake format. Inspect its proxy declarations so a
 // private source response cannot retain excluded profiles outside normal intake.
 func forbiddenClashProfile(ctx context.Context, raw []byte) bool {
-	if !clashProfileList.Match(raw) {
+	if !hasClashProfileList(raw) {
 		return false
 	}
 	decoder := yaml.NewDecoder(&contextReader{ctx, bytes.NewReader(raw)})

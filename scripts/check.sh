@@ -38,6 +38,7 @@ integration_checks() {
     python3 scripts/egress-delivery-test.py
     python3 scripts/egress-live-throughput-test.py
 
+    python3 -B scripts/throughput-proof-test.py
     python3 scripts/benchmark-test.py
 
     python3 scripts/egress-country-test.py

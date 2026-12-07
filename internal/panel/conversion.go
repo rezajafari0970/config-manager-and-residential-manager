@@ -17,6 +17,27 @@ import (
 	"time"
 )
 
+const conversionCurrentMembers = `SELECT DISTINCT m.raw_hash AS hash,m.kind,m.size
+ FROM memberships m JOIN artifacts a ON a.id=m.artifact_id JOIN sources s ON s.id=m.source_id
+ WHERE a.expires>CAST(unixepoch('subsec')*1000 AS INTEGER) AND s.enabled=1
+ AND NOT EXISTS(SELECT 1 FROM config_controls c WHERE c.id=a.id AND c.expires>CAST(unixepoch('subsec')*1000 AS INTEGER))`
+
+const conversionMemberVetoes = ` AND m.raw_hash NOT IN (SELECT hash FROM input_blocked) AND m.artifact_id NOT IN (SELECT identity FROM input_blocked_identities)`
+const conversionRetainedUnion = ` UNION SELECT hash,kind,size FROM egress_eligible`
+
+// A full sync runs under the sole writer. Share one veto set between current
+// raw inputs and whole retained identity partitions. The post-ranking filter
+// keeps a live source raw ahead of the same retained first-test representative.
+const sharedConversionVetoes = `input_blocked(hash) AS MATERIALIZED (SELECT hash FROM main.input_blocked),
+ input_blocked_identities(identity) AS MATERIALIZED (` + blockedConversionIdentities + `)`
+
+const conversionSyncInputs = `WITH ` + sharedConversionVetoes + `,
+ ordinary AS MATERIALIZED (` + conversionCurrentMembers + conversionMemberVetoes + conversionRetainedUnion + `),
+ retained AS (` + rankedConversionFirst + selectedConversionFirst + `)
+ SELECT hash,kind,size FROM ordinary
+ UNION ALL SELECT f.hash,f.kind,f.size FROM retained f
+ WHERE NOT EXISTS(SELECT 1 FROM ordinary i WHERE i.hash=f.hash)`
+
 // Schema 6 deliberately removes the persistent laboratory. Only current source
 // membership may own conversion jobs or results. Original payloads remain exact.
 func (s *Store) migrateV6() error {
@@ -43,10 +64,7 @@ func (s *Store) migrateV6() error {
  DROP TABLE IF EXISTS probe_results;DROP TABLE IF EXISTS probe_jobs;
  DROP TABLE IF EXISTS probe_models;DROP TABLE IF EXISTS probe_settings;
  DROP TABLE IF EXISTS probe_worker;DROP TABLE IF EXISTS bank_samples;
- CREATE VIEW conversion_inputs AS SELECT DISTINCT m.raw_hash AS hash,m.kind,m.size
- FROM memberships m JOIN artifacts a ON a.id=m.artifact_id JOIN sources s ON s.id=m.source_id
- WHERE a.expires>CAST(unixepoch('subsec')*1000 AS INTEGER) AND s.enabled=1
- AND NOT EXISTS(SELECT 1 FROM config_controls c WHERE c.id=a.id AND c.expires>CAST(unixepoch('subsec')*1000 AS INTEGER));
+ CREATE VIEW conversion_inputs AS ` + conversionCurrentMembers + `;
  CREATE TABLE conversion_jobs(hash TEXT PRIMARY KEY,revision INTEGER NOT NULL DEFAULT 1,state TEXT NOT NULL DEFAULT 'queued',token TEXT NOT NULL DEFAULT '',lease_until INTEGER NOT NULL DEFAULT 0,next_run INTEGER NOT NULL DEFAULT 0,failures INTEGER NOT NULL DEFAULT 0,version TEXT NOT NULL DEFAULT '');
  CREATE INDEX conversion_due ON conversion_jobs(next_run,lease_until);
  CREATE TABLE conversion_results(hash TEXT PRIMARY KEY REFERENCES conversion_jobs(hash) ON DELETE CASCADE,candidate_hash TEXT NOT NULL,candidate_size INTEGER NOT NULL,rule TEXT NOT NULL,core TEXT NOT NULL,connection TEXT NOT NULL,code TEXT NOT NULL,tested INTEGER NOT NULL,valid_until INTEGER NOT NULL,runtime_hash TEXT NOT NULL,version TEXT NOT NULL,requires_connection INTEGER NOT NULL);
@@ -75,11 +93,7 @@ func syncConversions(ctx context.Context, tx *sql.Tx) error {
  ) WITHOUT ROWID;
  DELETE FROM temp.conversion_sync_inputs;
  INSERT OR IGNORE INTO temp.conversion_sync_inputs
- WITH ordinary AS MATERIALIZED (SELECT hash,kind,size FROM conversion_inputs)
- SELECT hash,kind,size FROM ordinary
- UNION ALL
- SELECT f.hash,f.kind,f.size FROM conversion_first_inputs f
- WHERE NOT EXISTS(SELECT 1 FROM ordinary i WHERE i.hash=f.hash)`)
+`+conversionSyncInputs)
 	slowQueueOperation("conversion_sync_inputs", started, &queuePerfSyncInputs)
 	if err != nil {
 		return err
@@ -190,7 +204,9 @@ func (s *Store) claimProbe(ctx context.Context, full bool) (*probe.Job, error) {
 		return nil, nil
 	}
 	candidates, e := s.readProbeShortlist(ctx, preNow, full)
-	if e != nil {
+	// With no hint there is nothing the writer can grant. Newly arrived work
+	// will be selected by the next poll, as after an empty writer recheck.
+	if e != nil || len(candidates) == 0 {
 		return nil, e
 	}
 	admissionStarted := time.Now()
@@ -220,7 +236,7 @@ func (s *Store) claimProbe(ctx context.Context, full bool) (*probe.Job, error) {
  FROM conversion_settings WHERE id=1`, now).Scan(&settings.Enabled, &settings.Concurrency, &settings.TimeoutSeconds, &settings.RetestSeconds, &settings.HealthTTLSeconds, &active, &writerMaintenance); e != nil {
 		return nil, e
 	}
-	if !settings.Enabled || active >= min(20, settings.Concurrency) || len(candidates) == 0 {
+	if !settings.Enabled || active >= min(20, settings.Concurrency) {
 		return nil, tx.Commit()
 	}
 	if errPre == nil && maintenance != writerMaintenance {

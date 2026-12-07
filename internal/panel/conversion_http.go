@@ -51,13 +51,19 @@ const conversionQuery = `WITH choices AS (
  WHERE a.expires>? AND s.enabled=1 AND NOT EXISTS(SELECT 1 FROM config_controls c WHERE c.id=a.id AND c.expires>?)` + inputOutputGate + `/* source filter */)
  SELECT family,current,id,raw_hash,kind,expires,coalesce(state,'queued'),coalesce(candidate_hash,''),coalesce(code,''),coalesce(core,'not_run'),coalesce(connection,'not_run'),coalesce(tested,0),coalesce(valid_until,0),coalesce(available,0),prepared,engine,preparation_code,coalesce(next_run,0) FROM choices WHERE choice=1`
 
-// The small revalidation batch includes every current raw alias before
-// ranking and every owner alias that can exclude one of its identities.
-const exportIdentityScope = `WITH ident(id) AS MATERIALIZED (SELECT value FROM json_each(?)),
+// Limit both raw and historical identity vetoes to identities which could be
+// returned. Even large revalidation batches run under the publication fence.
+const conversionScopeSuffix = `),
 relevant(hash) AS MATERIALIZED (
  SELECT m.raw_hash FROM ident x CROSS JOIN memberships m ON m.artifact_id=x.id
  UNION SELECT o.hash FROM ident x CROSS JOIN egress_owners o ON o.identity=x.id
 ),` + conversionScopedExclusions + `, choices AS`
+
+func scopeConversionQuery(query, identities string) string {
+	scope := "WITH ident(id) AS MATERIALIZED (" + identities + conversionScopeSuffix
+	query = strings.Replace(query, "WITH choices AS", scope, 1)
+	return strings.Replace(query, inputOutputGate, " AND m.raw_hash NOT IN (SELECT hash FROM blocked) AND a.id NOT IN (SELECT id FROM blocked_id) ", 1)
+}
 
 // Freeze lease activity, proof expiry and visibility to the same read clock
 // for both the identity list and its per-source summary.
@@ -95,44 +101,45 @@ func querySourceCandidateConversions(ctx context.Context, db conversionQuerier, 
 
 func queryScopedConversions(ctx context.Context, db conversionQuerier, source string, identities []string, candidate string, page int, all, healthyOnly bool) ([]Conversion, error) {
 	now := readStamp(ctx)
-	q := conversionQuery
-	args := conversionQueryArgs(now)
-	filter := ""
-	if source != "" {
-		filter += " AND m.source_id=?"
-		args = append(args, source)
-	}
-	// Restrict by the partition key, never the candidate hash: all raw aliases
-	// of this identity must still participate in the exact same winner ranking.
-	if len(identities) > 0 {
+	// Only use a receipt to shortlist whole identities. Every current raw alias
+	// still participates in the original window ranking and final predicates.
+	var scopeArgs []any
+	var ident string
+	switch {
+	case len(identities) > 0:
 		list, err := json.Marshal(identities)
 		if err != nil {
 			return nil, err
 		}
-		if len(identities) <= 64 {
-			q = strings.Replace(q, "WITH choices AS", exportIdentityScope, 1)
-			q = strings.Replace(q, inputOutputGate, " AND m.raw_hash NOT IN (SELECT hash FROM blocked) AND a.id NOT IN (SELECT id FROM blocked_id) ", 1)
-			filter += " AND m.artifact_id IN (SELECT id FROM ident)"
-			args = append([]any{string(list)}, args...)
-		} else {
-			filter += " AND m.artifact_id IN (SELECT value FROM json_each(?))"
-			args = append(args, string(list))
-		}
-	} else if healthyOnly {
-		// Rank every alias of each potentially healthy identity. The final
-		// predicate below still applies to the winner of the full partition.
-		filter += " AND m.artifact_id IN (SELECT member.artifact_id FROM conversion_results result JOIN memberships member ON member.raw_hash=result.hash WHERE result.core='passed' AND result.connection='passed' AND result.version=? AND result.valid_until>?)"
-		args = append(args, convert.Version, now)
+		ident = "SELECT value FROM json_each(?)"
+		scopeArgs = []any{string(list)}
+	case candidate != "":
+		ident = "SELECT DISTINCT m.artifact_id FROM conversion_results r JOIN memberships m ON m.raw_hash=r.hash WHERE r.candidate_hash=?"
+		scopeArgs = []any{candidate}
+	case healthyOnly:
+		ident = "SELECT DISTINCT m.artifact_id FROM conversion_results r JOIN memberships m ON m.raw_hash=r.hash WHERE r.core='passed' AND r.connection='passed' AND r.version=? AND r.valid_until>?"
+		scopeArgs = []any{convert.Version, now}
+	default:
+		ident = "SELECT DISTINCT m.artifact_id FROM memberships m"
 	}
-	// Restrict whole identity partitions using the indexed candidate lookup.
-	// Filtering raw aliases before ranking would incorrectly promote stale bytes.
-	if candidate != "" {
-		filter += " AND a.id IN (SELECT cm.artifact_id FROM conversion_results cr JOIN memberships cm ON cm.raw_hash=cr.hash WHERE cr.candidate_hash=?)"
-		args = append(args, candidate)
-		q = strings.Replace(q, "WHERE choice=1", "WHERE choice=1 AND candidate_hash=?", 1)
+	if source != "" && len(identities) == 0 {
+		if candidate != "" || healthyOnly {
+			ident += " AND m.source_id=?"
+		} else {
+			ident += " WHERE m.source_id=?"
+		}
+		scopeArgs = append(scopeArgs, source)
+	}
+	q := scopeConversionQuery(conversionQuery, ident)
+	args := append(scopeArgs, conversionQueryArgs(now)...)
+	filter := " AND m.artifact_id IN (SELECT id FROM ident)"
+	if source != "" {
+		filter += " AND m.source_id=?"
+		args = append(args, source)
 	}
 	q = strings.Replace(q, "/* source filter */", filter, 1)
 	if candidate != "" {
+		q += " AND candidate_hash=?"
 		args = append(args, candidate)
 	}
 	if healthyOnly {

@@ -497,7 +497,7 @@ func (s *Store) Complete(ctx context.Context, job collect.Job, result collect.Re
 				globallySuppressed = true
 				continue
 			}
-			if e = saveRepair(ctx, tx, item); e != nil {
+			if e = saveRepairs(ctx, tx, []collect.Item{item}); e != nil {
 				return e
 			}
 			res, err := tx.ExecContext(ctx, "INSERT INTO artifacts(id,hash,kind,size,created,expires,quality) SELECT ?,?,?,?,?,?,? WHERE NOT EXISTS(SELECT 1 FROM config_controls WHERE id=? AND action='deleted' AND expires>?) ON CONFLICT(id) DO NOTHING", item.Identity, item.Hash, item.Kind, item.Size, stamp, expiry, item.Quality, item.Identity, stamp)
@@ -866,22 +866,31 @@ func (s *Store) StageBatch(ctx context.Context, job collect.Job, items []collect
 	if !valid {
 		return 0, ErrConflict
 	}
-	added := 0
+	if len(items) == 0 {
+		return 0, tx.Commit()
+	}
+	// Keep input order: the first representation of an identity wins and each
+	// distinct raw representation still receives its individual repair report.
+	args := make([]any, 0, 7*len(items))
 	for _, item := range items {
-		result, e := tx.ExecContext(ctx, "INSERT INTO staged(source_id,token,identity,hash,kind,size,quality) VALUES (?,?,?,?,?,?,?) ON CONFLICT(token,identity) DO NOTHING", job.ID, job.Token, item.Identity, item.Hash, item.Kind, item.Size, item.Quality)
-		if e != nil {
-			return 0, e
-		}
-		n, _ := result.RowsAffected()
-		added += int(n)
-		if e = saveRepair(ctx, tx, item); e != nil {
-			return 0, e
-		}
+		args = append(args, job.ID, job.Token, item.Identity, item.Hash, item.Kind, item.Size, item.Quality)
+	}
+	values := strings.TrimSuffix(strings.Repeat("(?,?,?,?,?,?,?),", len(items)), ",")
+	result, e := tx.ExecContext(ctx, `INSERT INTO staged(source_id,token,identity,hash,kind,size,quality) VALUES `+values+` ON CONFLICT(token,identity) DO NOTHING`, args...)
+	if e != nil {
+		return 0, e
+	}
+	added, e := result.RowsAffected()
+	if e != nil {
+		return 0, e
+	}
+	if e = saveRepairs(ctx, tx, items); e != nil {
+		return 0, e
 	}
 	if e = tx.Commit(); e != nil {
 		return 0, e
 	}
-	return added, nil
+	return int(added), nil
 }
 
 func (s *Store) WalkOutputs(ctx context.Context, visit func(Artifact) error) error {

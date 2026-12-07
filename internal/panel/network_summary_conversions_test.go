@@ -104,3 +104,49 @@ func TestNetworkSummaryWinnersMatchConversions(t *testing.T) {
 	exec("UPDATE artifacts SET expires=0 WHERE id=(SELECT artifact_id FROM memberships WHERE source_id=?)", alias)
 	check(0)
 }
+
+func TestNetworkGroupScopeKeepsEveryAliasInWinnerRanking(t *testing.T) {
+	s := testStore(t)
+	ctx := context.Background()
+	_, job := addConversion(t, s, conversionSample)
+	if err := s.CompleteProbe(ctx, conversionResult(job, 0, true)); err != nil {
+		t.Fatal(err)
+	}
+	source := testSource()
+	source.URL = "https://example.com/alias"
+	aliasSource, err := s.Save(ctx, "", 0, source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	completeIntakeFixture(t, s, aliasSource, fixtureResult(t, s, conversionSample+"-alias"), false, time.Now())
+	var other string
+	if err := s.db.QueryRow("SELECT raw_hash FROM memberships WHERE source_id=?", aliasSource).Scan(&other); err != nil || other == job.Hash {
+		t.Fatal("fixture requires distinct raw revisions", err)
+	}
+	now := time.Now().UnixMilli()
+	for hash, cdn := range map[string]string{job.Hash: "cloudflare", other: "fastly"} {
+		if _, err := s.db.Exec("INSERT INTO network_classifications VALUES(?,'unknown',?,'fixture','[]',?,?,0)", hash, cdn, now, now+60000); err != nil {
+			t.Fatal(err)
+		}
+	}
+	snap, done, err := s.readSnapshot(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer done()
+	for _, healthyOnly := range []bool{false, true} {
+		for _, cdn := range []string{"cloudflare", "fastly"} {
+			rows, err := s.scopedNetworkEntries(snap, s.read(snap), "cdn", cdn, nil, healthyOnly)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if cdn == "cloudflare" {
+				if len(rows) != 1 || rows[0].Hash != job.Hash {
+					t.Fatal("winning raw revision lost its CDN")
+				}
+			} else if len(rows) != 0 {
+				t.Fatal("a losing alias supplied the CDN")
+			}
+		}
+	}
+}

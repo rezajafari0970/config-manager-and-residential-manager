@@ -205,27 +205,28 @@ func countryStateWithTotals(ctx context.Context, q databaseQuery, totals country
 			return nil, errors.New("invalid stored residential country selection")
 		}
 	}
+	// Each (hash,country) pair is unique. Count a multi-country identity once,
+	// on its first country, while aggregating the same eligible observations.
 	counts := map[string]int{}
-	rows, e := q.QueryContext(ctx, "SELECT c.country,count(*) FROM egress_countries c JOIN egress_geo_eligible g ON g.hash=c.hash WHERE c.last_seen>? GROUP BY c.country", readStamp(ctx)-egress.CountryWindow)
+	var shared int
+	rows, e := q.QueryContext(ctx, `SELECT country,count(*),sum(countries>1 AND country=first_country)
+ FROM (SELECT c.country, count(*) OVER each_hash AS countries, min(c.country) OVER each_hash AS first_country
+ FROM egress_geo_eligible g CROSS JOIN egress_countries c ON c.hash=g.hash
+ WHERE c.last_seen>? WINDOW each_hash AS (PARTITION BY g.hash)) GROUP BY country`, readStamp(ctx)-egress.CountryWindow)
 	if e != nil {
 		return nil, e
 	}
+	defer rows.Close()
 	for rows.Next() {
 		var c string
-		var n int
-		if e = rows.Scan(&c, &n); e != nil {
-			rows.Close()
+		var n, multiple int
+		if e = rows.Scan(&c, &n, &multiple); e != nil {
 			return nil, e
 		}
 		counts[c] = n
+		shared += multiple
 	}
-	e = rows.Err()
-	rows.Close()
-	if e != nil {
-		return nil, e
-	}
-	var shared int
-	if e = q.QueryRowContext(ctx, "SELECT count(*) FROM (SELECT c.hash FROM egress_countries c JOIN egress_geo_eligible g ON g.hash=c.hash WHERE c.last_seen>? GROUP BY c.hash HAVING count(*)>1)", readStamp(ctx)-egress.CountryWindow).Scan(&shared); e != nil {
+	if e = rows.Err(); e != nil {
 		return nil, e
 	}
 	return map[string]any{"policy": p, "match_mode": "any", "codes": egress.CountryCodes(), "counts": counts, "known": totals.known, "shared": shared, "published": totals.published, "unknown": totals.eligible - totals.known, "window_ms": egress.CountryWindow}, nil

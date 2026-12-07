@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Unprivileged regression tests. Kernel sandbox acceptance is --self-test."""
+import sys
 import base64, copy, importlib.util, json, pathlib, tempfile, unittest, subprocess, threading, time
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -7,6 +8,24 @@ spec=importlib.util.spec_from_file_location('probe',pathlib.Path(__file__).with_
 p=importlib.util.module_from_spec(spec);spec.loader.exec_module(p)
 
 class ProbeTests(unittest.TestCase):
+ def test_launcher_sets_membership_limits_and_preserves_args_before_exec(self):
+  with tempfile.TemporaryDirectory() as work:
+   group = pathlib.Path(work)
+   script = str(pathlib.Path(__file__).with_name('live-probe.py'))
+   child = ('import json,os,resource,sys; print(json.dumps([os.getpid(),sys.argv[1:],'
+            '[resource.getrlimit(x) for x in (resource.RLIMIT_NOFILE, resource.RLIMIT_FSIZE, resource.RLIMIT_CORE)]]))')
+   args = [sys.executable, script, '--sandbox-launch', str(group),sys.executable, '-c', child, 'first argument', 'second']
+   run = subprocess.run(args, check=True, capture_output=True, timeout=10)
+   pid, argv, limits = json.loads(run.stdout)
+   self.assertEqual((group/'cgroup.procs').read_text(), str(pid))
+   self.assertEqual(argv, ['first argument', 'second'])
+   self.assertEqual(limits, [[256,256],[1048576,1048576],[0,0]])
+   (group/'cgroup.procs').unlink()
+   (group/'cgroup.procs').mkdir()
+   failed = subprocess.run(args, capture_output=True, timeout=10)
+   self.assertNotEqual(failed.returncode, 0)
+   self.assertEqual(failed.stdout, b'')
+
  def test_supervisor_sandbox_check_uses_allowed_upstream(self):
   cfg = p.preflight.parse_runtime_config(p.SANDBOX_CHECK_CONFIG)
   p.preflight.require_enabled_config(cfg)

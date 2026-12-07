@@ -121,25 +121,25 @@ func (d textFormat) emitBase64(ctx context.Context, raw []byte, emit Emitter) er
 type envelopeWhitespaceReader struct{ r *bufio.Reader }
 
 func (r *envelopeWhitespaceReader) Read(p []byte) (int, error) {
-	n := 0
-	for n < len(p) {
-		b, err := r.r.ReadByte()
-		if err != nil {
-			if n > 0 {
-				return n, nil
+	for {
+		n, err := r.r.Read(p)
+		first := bytes.IndexAny(p[:n], " \r\n\t")
+		if first < 0 {
+			return n, err
+		}
+		write := first
+		for _, c := range p[first+1 : n] {
+			switch c {
+			case ' ', '\r', '\n', '\t':
+				continue
 			}
-			return 0, err
+			p[write] = c
+			write++
 		}
-		if b == ' ' || b == '\r' || b == '\n' || b == '\t' {
-			continue
-		}
-		p[n] = b
-		n++
-		if r.r.Buffered() == 0 {
-			break
+		if write > 0 || err != nil {
+			return write, err
 		}
 	}
-	return n, nil
 }
 
 // A wrapped JSON continuation can itself start with a complete child object.

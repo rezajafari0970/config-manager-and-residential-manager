@@ -16,6 +16,10 @@ import (
 func TestClaimAdmissionKeepsSingleExportAndWriterAvailable(t *testing.T) {
 	s := testStore(t)
 	seedRotation(t, s, 61, 2)
+	// These receipts are fresh; make an actual renewal due for the claim test.
+	if _, err := s.db.Exec("UPDATE conversion_jobs SET next_run=0"); err != nil {
+		t.Fatal(err)
+	}
 	ctx := context.Background()
 	// Prepare a real output round before simulating one slow background claim.
 	if next, err := s.prepareRotation(ctx); err != nil || next == nil {
@@ -59,6 +63,20 @@ func TestClaimAdmissionKeepsSingleExportAndWriterAvailable(t *testing.T) {
 	}
 	if _, err := s.ClaimEgressLane(limited, "initial"); err != nil {
 		t.Fatal("egress claim did not recover", err)
+	}
+}
+
+func TestEmptyOrdinaryPollDoesNotJoinWriterAdmission(t *testing.T) {
+	s := testStore(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	release, err := s.admitClaim(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	if job, err := s.ClaimProbe(ctx); err != nil || job != nil {
+		t.Fatalf("empty queue waited for writer admission: job=%v err=%v", job != nil, err)
 	}
 }
 

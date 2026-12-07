@@ -6,8 +6,25 @@ configs execute as nobody in a read-only, capability-free mount/PID namespace.
 Only pre-resolved public proxy endpoint IP:port pairs and DNS:53 can leave it.
 Receipts contain hashes and bounded diagnosis codes, never credentials/logs.
 """
+# Every exact-config build and every live session starts this same wrapper.
+# Enter the job cgroup and set limits before exec, without importing the
+# supervisor's parsers and networking modules in each short-lived child.
+if __name__ == '__main__':
+    import os
+    import resource
+    import sys
+
+    if len(sys.argv) < 4 or sys.argv[1] != '--sandbox-launch':
+        raise SystemExit('use probe-one.py')
+    with open(os.path.join(sys.argv[2], 'cgroup.procs'), 'w', encoding='ascii') as membership:
+        membership.write(str(os.getpid()))
+    resource.setrlimit(resource.RLIMIT_NOFILE, (256, 256))
+    resource.setrlimit(resource.RLIMIT_FSIZE, (1024*1024, 1024*1024))
+    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    os.execv(sys.argv[3], sys.argv[3:])
+
 import argparse, base64, concurrent.futures, contextlib, copy, fcntl, hashlib, ipaddress
-import json, os, pathlib, resource, signal, subprocess, importlib.util, select
+import json, os, pathlib, signal, subprocess, importlib.util, select
 import tempfile, threading, time, urllib.request, uuid
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -341,11 +358,3 @@ def test_candidate(box,candidate,timeout,validated_sha256=None,session_check=Non
     else:result.update(connection='failed' if ready else 'not_run',
                        code='minimal_transfer_incomplete' if ready else classify(log,'runtime_start_failed'))
     return result
-
-if __name__=='__main__':
-    import sys
-    if len(sys.argv)>2 and sys.argv[1]=='--sandbox-launch':
-        cg=pathlib.Path(sys.argv[2]);(cg/'cgroup.procs').write_text(str(os.getpid()))
-        resource.setrlimit(resource.RLIMIT_NOFILE,(256,256));resource.setrlimit(resource.RLIMIT_FSIZE,(1024*1024,1024*1024));resource.setrlimit(resource.RLIMIT_CORE,(0,0))
-        os.execv(sys.argv[3],sys.argv[3:])
-    raise SystemExit("use probe-one.py")

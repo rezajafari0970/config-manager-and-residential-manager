@@ -14,6 +14,8 @@ type databaseQuery interface {
 	QueryRowContext(context.Context, string, ...any) *sql.Row
 }
 
+const blockedConversionIdentities = `SELECT identity FROM input_exclusions UNION SELECT identity FROM egress_owners WHERE hash IN (SELECT hash FROM input_blocked)`
+
 // The one-way reset is explicitly requested. Only old investigation state is
 // discarded; acquisitions, templates, ordinary outputs and manual exclusions survive.
 func (s *Store) migrateEgress() error {
@@ -115,7 +117,7 @@ func (s *Store) migrateEgress() error {
  INSERT OR IGNORE INTO egress_owners SELECT DISTINCT raw_hash,artifact_id,source_id FROM memberships;
  CREATE VIEW IF NOT EXISTS egress_eligible AS SELECT j.* FROM egress_jobs j JOIN egress_settings s ON s.id=1 WHERE s.enabled=1 AND j.state='RESIDENTIAL' AND j.paused=0 AND j.valid_until>CAST(unixepoch('subsec')*1000 AS INTEGER) AND j.candidate_hash!='' AND NOT EXISTS(SELECT 1 FROM egress_owners o JOIN input_exclusions x ON x.identity=o.identity WHERE o.hash=j.hash) AND NOT EXISTS(SELECT 1 FROM egress_owners o JOIN config_controls c ON c.id=o.identity WHERE o.hash=j.hash AND c.expires>CAST(unixepoch('subsec')*1000 AS INTEGER));
  CREATE VIEW IF NOT EXISTS input_blocked AS SELECT hash FROM input_exclusions UNION SELECT hash FROM egress_jobs WHERE ever_accepted=1 AND NOT EXISTS(SELECT 1 FROM egress_eligible e WHERE e.hash=egress_jobs.hash);
- CREATE VIEW IF NOT EXISTS input_blocked_identities AS SELECT identity FROM input_exclusions UNION SELECT identity FROM egress_owners WHERE hash IN (SELECT hash FROM input_blocked);
+ CREATE VIEW IF NOT EXISTS input_blocked_identities AS ` + blockedConversionIdentities + `;
  `)
 	if e != nil {
 		return fmt.Errorf("new egress schema: %w", e)
@@ -126,10 +128,10 @@ func (s *Store) migrateEgress() error {
 			return e
 		}
 		if !strings.Contains(q, "input_blocked") {
-			q += " AND m.raw_hash NOT IN (SELECT hash FROM input_blocked) AND m.artifact_id NOT IN (SELECT identity FROM input_blocked_identities)"
+			q += conversionMemberVetoes
 		}
 		if name == "conversion_inputs" && !strings.Contains(q, "egress_eligible") {
-			q += " UNION SELECT hash,kind,size FROM egress_eligible"
+			q += conversionRetainedUnion
 		}
 		if _, e = tx.Exec("DROP VIEW " + name + ";" + q); e != nil {
 			return e

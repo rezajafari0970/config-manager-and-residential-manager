@@ -9,12 +9,44 @@ from pathlib import Path
 WINDOW_MS = 15 * 60 * 1000
 TARGET = 2000
 
+def residential_completions(db, since, now):
+    """Count first and follow-up attempts only where immutable events record that distinction."""
+    columns = {row[1] for row in db.execute("PRAGMA table_info(egress_events)")}
+    scope_since = None
+    if 'first_result_scope' in columns and db.execute(
+        "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='metadata'"
+    ).fetchone():
+        row = db.execute("SELECT value FROM metadata WHERE key='egress-first-results-since'").fetchone()
+        if row and str(row[0]).isdecimal() and 0 < int(row[0]) <= now:
+            scope_since = max(since, int(row[0]))
+    total = first = follow_up = None
+    if scope_since is not None:
+        total, first, follow_up = db.execute("""
+            SELECT count(*),
+                   count(*) FILTER(WHERE at>=? AND first_result_scope IN ('current','withdrawn','historical')),
+                   count(*) FILTER(WHERE at>=? AND first_result_scope='')
+            FROM egress_events WHERE at>=? AND at<=?
+        """, (scope_since, scope_since, since, now)).fetchone()
+    elif 'at' in columns:
+        total = db.execute("SELECT count(*) FROM egress_events WHERE at>=? AND at<=?", (since, now)).fetchone()[0]
+    unclassified = total - (first or 0) - (follow_up or 0) if total is not None else None
+    return {
+        'completed_events': total,
+        'first_completed_rows': first if scope_since == since and unclassified == 0 else None,
+        'observed_first_events': first,
+        'observed_followup_events': follow_up,
+        'unclassified_events': unclassified,
+        'scope_observed_from_ms': scope_since,
+    }
+
+
 def evaluate(db_path, now_ms=None):
     now = int(time.time() * 1000) if now_ms is None else now_ms
     since = now - WINDOW_MS
     db = sqlite3.connect('file:' + db_path + '?mode=ro', uri=True, timeout=15)
     db.execute('PRAGMA query_only=ON')
     try:
+        db.execute('BEGIN')
         def count(sql, args=()):
             return db.execute(sql, args).fetchone()[0]
         # Unique immutable identities, not repeated attempts or HTTP ping alone.
@@ -24,7 +56,7 @@ def evaluate(db_path, now_ms=None):
             WHERE tested>=? AND tested<=? AND core='passed' AND connection='passed'
             AND valid_until>tested AND runtime_hash=candidate_hash""", (since, now))
         residential = count('SELECT count(*) FROM egress_jobs WHERE tested>=? AND tested<=?', (since, now))
-        residential_first = count('SELECT count(*) FROM egress_jobs WHERE tested>=? AND tested<=? AND first_completed=1', (since, now))
+        residential_events = residential_completions(db, since, now)
         # A large historical pending population is not proof of runnable queue depth.
         waiting = count("SELECT count(*) FROM conversion_jobs WHERE state='queued'")
         untouched = count("""SELECT count(*) FROM conversion_jobs j
@@ -50,7 +82,7 @@ def evaluate(db_path, now_ms=None):
                                    'goal_met': ordinary >= TARGET},
                 'ordinary_healthy': {'verified_passed': ordinary_verified,
                                      'note': 'subset of ordinary results, not an independent throughput target'},
-                'residential': {'result_rows': residential, 'first_completed_rows': residential_first,
+                'residential': {'result_rows': residential, **residential_events,
                                 'rate_per_minute': round(residential/15, 2),
                                 'goal_met': residential >= TARGET},
                 'queue': {'ordinary_waiting': waiting, 'ordinary_unstarted': untouched,

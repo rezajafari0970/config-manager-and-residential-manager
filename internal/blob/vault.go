@@ -59,6 +59,10 @@ func (v *Vault) path(h string) string { return filepath.Join(v.dir, h+".blob") }
 
 // Put pins the resulting file until Release. A DB publication must finish before Release.
 func (v *Vault) Put(ctx context.Context, r io.Reader) (Ref, error) {
+	return v.put(ctx, r, chunkSize)
+}
+
+func (v *Vault) put(ctx context.Context, r io.Reader, bufferSize int) (Ref, error) {
 	f, err := os.CreateTemp(v.dir, ".write-")
 	if err != nil {
 		return Ref{}, err
@@ -75,7 +79,7 @@ func (v *Vault) Put(ctx context.Context, r io.Reader) (Ref, error) {
 		return Ref{}, err
 	}
 	hash := sha256.New()
-	buf := make([]byte, chunkSize)
+	buf := make([]byte, bufferSize)
 	var size int64
 	var sequence uint64
 	input := &sourceReader{Reader: r}
@@ -166,7 +170,9 @@ func (v *Vault) PutBytes(ctx context.Context, data []byte) (Ref, error) {
 	}
 	// A missing or damaged entry uses the same durable atomic repair as a
 	// streaming acquisition, including concurrent duplicate publication.
-	return v.Put(ctx, bytes.NewReader(data))
+	// A known small profile fits into a single unchanged CRV1 chunk. Avoid
+	// allocating a full streaming buffer for each new share URI.
+	return v.put(ctx, bytes.NewReader(data), max(1, min(len(data), chunkSize)))
 }
 
 // Match decoded chunks to the caller's exact bytes without a second buffer.

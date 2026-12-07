@@ -2,14 +2,16 @@ package panel
 
 // ident(id) lists the selected canonical identities. relevant(hash) contains
 // every selected raw and every historical owner alias of those identities.
-// Evaluate the same vetoes for claim ownership and export revalidation.
+// Query the two partial indexes independently so negative matches need no
+// archived decision payload. Claims and export revalidation share these vetoes.
 const conversionScopedExclusions = `blocked(hash) AS MATERIALIZED (
  SELECT scoped.hash FROM relevant scoped WHERE
  EXISTS(SELECT 1 FROM input_exclusions ex WHERE ex.hash=scoped.hash) OR
  EXISTS(SELECT 1 FROM egress_owners eo CROSS JOIN egress_iran_guard ig ON ig.identity=eo.identity WHERE eo.hash=scoped.hash) OR
  EXISTS(SELECT 1 FROM egress_retirements er WHERE er.hash=scoped.hash) OR
- EXISTS(SELECT 1 FROM egress_jobs ej WHERE ej.hash=scoped.hash AND
- (json_extract(ej.decision,'$.country_conflict')=1 OR (ej.ever_accepted=1 AND NOT EXISTS(SELECT 1 FROM egress_eligible ee WHERE ee.hash=scoped.hash))))
+ EXISTS(SELECT 1 FROM egress_jobs ej INDEXED BY egress_iran_conflicts WHERE ej.hash=scoped.hash AND json_extract(ej.decision,'$.country_conflict')=1) OR
+ EXISTS(SELECT 1 FROM egress_jobs ej INDEXED BY egress_accepted WHERE ej.hash=scoped.hash AND ej.ever_accepted=1
+ AND NOT EXISTS(SELECT 1 FROM egress_eligible ee WHERE ee.hash=scoped.hash))
 ),
 blocked_id(id) AS MATERIALIZED (
  SELECT x.id FROM ident x WHERE EXISTS(SELECT 1 FROM input_exclusions ex WHERE ex.identity=x.id)

@@ -66,13 +66,15 @@ func archiveRecoveryState(ctx context.Context, q databaseQuery) (archiveRecovery
 
 // Limit the driving keys to committed memberships and explicitly preserved
 // withdrawals. One current membership takes precedence over any withdrawal.
+// Compute its queue state once: several counts and age ranges use that state,
+// and each evaluation can look up owners, arrival times, and first verdicts.
 const firstAssessmentQueueSQL = `SELECT * FROM (WITH population AS MATERIALIZED (
  SELECT identity,max(present) AS present FROM (
    SELECT DISTINCT artifact_id AS identity,1 AS present FROM memberships
    UNION ALL SELECT u.identity,0 FROM (SELECT DISTINCT hash FROM egress_first_backlog) b
    CROSS JOIN egress_unique u ON u.hash=b.hash
  ) GROUP BY identity
-), states AS (
+), states AS MATERIALIZED (
  SELECT k.present,max(u.created,coalesce((SELECT min(a.queued_at) FROM egress_first_arrivals a WHERE a.identity=u.identity AND a.received_at>?1-` + egressArrivalWindow + `),0)) AS created,j.retry_streak,(c.action='deleted' OR j.reason='manual_delete') AS operator_excluded,CASE
    WHEN x.identity IS NOT NULL OR g.state='BLOCKED' OR c.action='deleted' OR j.state='DELETED' THEN 'excluded'
    WHEN j.hash IS NULL THEN 'missing'
