@@ -98,6 +98,10 @@ func TestEgressAnyCountrySharedOutputsAndMigration(t *testing.T) {
 					if err := json.Unmarshal(rr.Body.Bytes(), &entries); err != nil || len(entries) != 1 {
 						t.Fatal("shared member duplicated", err, len(entries))
 					}
+					var item struct{ Remarks string }
+					if json.Unmarshal(entries[0], &item) != nil || item.Remarks != "🌐 Multiple Countries" {
+						t.Fatal("a policy match must not conceal multiple current Ads countries")
+					}
 				}
 			}
 		}

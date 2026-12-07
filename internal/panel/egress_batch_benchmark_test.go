@@ -25,6 +25,11 @@ func BenchmarkResidential500(b *testing.B) {
 	benchmarkResidentialBatch(b, 500)
 }
 
+// A 1000-unique-input acceptance-scale fixture for the entire local pipeline.
+func BenchmarkResidential1000(b *testing.B) {
+	benchmarkResidentialBatch(b, 1000)
+}
+
 func BenchmarkResidential1800(b *testing.B) {
 	benchmarkResidentialBatch(b, 1800)
 }
@@ -85,9 +90,20 @@ func benchmarkResidentialBatch(b *testing.B, count int) {
 			for range 4 {
 				wg.Go(func() {
 					for range count / 4 {
-						job, err := s.ClaimEgressLane(ctx, "initial")
+						// A nil claim is a legitimate race: another worker may have
+						// leased the ranked candidate before this worker's writer turn.
+						// Retry with bounded backoff rather than counting it as lost work.
+						var job *egress.Job
+						var err error
+						deadline := time.Now().Add(45 * time.Second)
+						for job == nil && err == nil && ctx.Err() == nil && time.Now().Before(deadline) {
+							job, err = s.ClaimEgressLane(ctx, "initial")
+							if job == nil && err == nil {
+								time.Sleep(10 * time.Millisecond)
+							}
+						}
 						if err != nil || job == nil {
-							b.Errorf("claim: job present=%v err=%v", job != nil, err)
+							b.Errorf("claim timed out: job present=%v err=%v", job != nil, err)
 							return
 						}
 						report := syntheticEgress(*job)

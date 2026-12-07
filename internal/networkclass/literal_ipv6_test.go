@@ -2,6 +2,7 @@ package networkclass
 
 import (
 	"encoding/base64"
+	"slices"
 	"testing"
 )
 
@@ -29,12 +30,18 @@ func TestLiteralIPv6ConfiguredAddressOnly(t *testing.T) {
 		{"wg_interface_is_not_server", `{"outbounds":[{"protocol":"wireguard","settings":{"address":["2001:db8::1/128"],"peers":[{"endpoint":"192.0.2.1:51820"}]}}]}`, false},
 		{"wg_peer", `{"outbounds":[{"protocol":"wireguard","settings":{"address":["10.0.0.1/32"],"peers":[{"endpoint":"[2001:db8::1]:51820"}]}}]}`, true},
 		{"dns_inbound_sni_ignored", `{"dns":{"servers":["2001:db8::1"]},"inbounds":[{"listen":"::"}],"outbounds":[{"type":"vless","server":"example.com","tls":{"server_name":"2001:db8::1"}}]}`, false},
-		{"mixed_profile", `{"outbounds":[{"type":"vless","server":"2001:db8::1"},{"type":"trojan","server":"192.0.2.1"}]}`, false},
+		{"mixed_profile", `{"outbounds":[{"type":"vless","server":"2001:db8::1"},{"type":"trojan","server":"192.0.2.1"}]}`, true},
 		{"json_envelope", "json://" + base64.StdEncoding.EncodeToString([]byte(`{"outbounds":[{"type":"vless","server":"2001:db8::1"}]}`)), true},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			if got := LiteralIPv6([]byte(c.raw)); got != c.want {
+			b := []byte(c.raw)
+			hosts, ipv6 := ConfiguredEndpoints(b)
+			expected, _ := Endpoints(b)
+			if ipv6 != c.want || !slices.Equal(hosts, expected) {
+				t.Fatalf("combined endpoints = %v IPv6 = %v; want %v, %v", hosts, ipv6, expected, c.want)
+			}
+			if got := LiteralIPv6(b); got != c.want {
 				t.Fatalf("got %v want %v", got, c.want)
 			}
 		})

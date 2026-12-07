@@ -19,8 +19,8 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"runtime"
 	"sync"
-	"sync/atomic"
 	"syscall"
 	"time"
 )
@@ -51,6 +51,11 @@ func (c client) call(ctx context.Context, path string, in, out any) error {
 	}
 	if out != nil {
 		return json.NewDecoder(io.LimitReader(r.Body, 16<<20)).Decode(out)
+	}
+	// The panel acknowledges status and lease writes with a small JSON boolean.
+	// Consume its known, bounded response so the Unix transport can reuse the socket.
+	if r.ContentLength > 0 && r.ContentLength <= 64 {
+		_, _ = io.Copy(io.Discard, io.LimitReader(r.Body, 64))
 	}
 	return nil
 }
@@ -304,12 +309,22 @@ func (d *driverSession) exchange(ctx context.Context, input []byte) ([]byte, err
 	}
 }
 
+// Bound the default by physical CPU availability; the resource governor
+// still adapts downward under pressure. An explicit --workers override
+// remains available for dedicated investigation hosts.
+func defaultEgressWorkers(cpus int) int {
+	if cpus < 1 {
+		cpus = 1
+	}
+	return min(egress.MaxWorkers, max(2, cpus*3))
+}
+
 func run() error {
 	socket := flag.String("socket", "/var/lib/config-repair/probe.sock", "local protected queue")
 	helper := flag.String("helper", "/opt/config-repair/current/scripts/egress-probe.py", "trusted driver")
 	prefix := flag.String("prefix", "cge", "isolated scope")
 	lockPath := flag.String("lock-file", "/run/config-repair-egress.lock", "single supervisor")
-	workers := flag.Int("workers", egress.MaxWorkers, "maximum concurrent isolated jobs")
+	workers := flag.Int("workers", defaultEgressWorkers(runtime.NumCPU()), "maximum concurrent isolated jobs")
 	flag.Parse()
 	if *workers < 1 || *workers > egress.MaxWorkers {
 		return errors.New("invalid worker limit")
@@ -331,12 +346,11 @@ func run() error {
 	c := client{&http.Client{Timeout: 30 * time.Second, Transport: &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
 		return (&net.Dialer{}).DialContext(ctx, "unix", *socket)
 	}}}}
-	governor := resourceGovernor{current: resourceCapacity(*workers, sampleResources(*prefix)), changed: time.Now()}
-	var capacityLimit atomic.Int32
-	capacityLimit.Store(int32(governor.current))
-	budget := resources.Budget{Directory: os.Getenv("CONFIG_REPAIR_RESOURCE_DIR")}
+	governor := expansionGovernor{resourceGovernor: resourceGovernor{current: resourceCapacity(min(*workers, baselineWorkers), sampleResources(*prefix)), changed: time.Now()}}
+	budgetDir := os.Getenv("CONFIG_REPAIR_RESOURCE_DIR")
+	admission := admissionController{client: c, budget: resources.Budget{Directory: budgetDir}}
+	admission.capacity.Store(int32(governor.current))
 	polls := map[string]*worker.PollGate{"initial": {}, "followup": {}}
-	var active atomic.Int32
 	var wg sync.WaitGroup
 	for slot := 1; slot <= *workers; slot++ {
 		wg.Add(1)
@@ -348,37 +362,17 @@ func run() error {
 			for ctx.Err() == nil {
 				var j *egress.Job
 				var release func()
-				capacity := int(capacityLimit.Load())
+				capacity := admission.limit()
 				lane := investigationLane(slot, capacity, claims)
-				if driver.idleAdmission(capacity) && polls[lane].Wait(ctx) {
-					var ok bool
-					const workingSet = 128 * 1024 * 1024
-					release, ok = budget.Try(workingSet)
-					if !ok && active.Load() < int32(min(4, capacity)) {
-						var ready bool
-						if err := c.call(ctx, "ready", nil, &ready); err == nil && ready {
-							release, ok = budget.TryProbe(workingSet)
-						}
-					}
-					var err error
-					if ok {
-						err = c.call(ctx, "claim", map[string]string{"lane": lane}, &j)
-					}
-					polls[lane].Finish(time.Now(), err == nil && j != nil)
-					if err != nil {
-						j = nil
-					}
-				}
-				if j == nil && release != nil {
-					release()
-					release = nil
+				if driver.idleAdmission(capacity) {
+					j, release = admission.claim(ctx, polls[lane], slot, lane)
 				}
 				if j != nil {
 					driver.idleRelease(time.Now(), true)
 					claims++
-					active.Add(1)
+					admission.active.Add(1)
 					func() { defer release(); execute(ctx, c, driver, *j) }()
-					active.Add(-1)
+					admission.active.Add(-1)
 					continue
 				}
 				driver.idleRelease(time.Now(), false)
@@ -394,10 +388,48 @@ func run() error {
 	defer worker.NotifySystemd("STOPPING=1")
 	ticker := time.NewTicker(5 * time.Second)
 	defer ticker.Stop()
+	var ticks int
+	var lastReported uint64
+	var status panelHeartbeat
+	var continuity storageContinuity
+	var continuityTicks int
 	for ctx.Err() == nil {
 		worker.NotifySystemd("WATCHDOG=1")
-		capacityLimit.Store(int32(governor.update(resourceCapacity(*workers, sampleResources(*prefix)), time.Now())))
-		_ = c.call(ctx, "status", map[string]any{"status": "running", "active": active.Load(), "code": fmt.Sprintf("capacity_%d", capacityLimit.Load())}, nil)
+		now := time.Now()
+		active := int(admission.active.Load())
+		sample := sampleResources(*prefix)
+		decision := governor.decide(*workers, sample, active, admission.granted.Load(), status.healthy(now), now, func() (int, string) {
+			return expansionCeiling(*prefix, os.ReadFile, sample.availableKB, active, *workers)
+		})
+		limit := int32(decision.effective)
+		if limit == 0 && admission.capacity.Load() != continuityCapacity {
+			admission.capacity.Store(0)
+		}
+		if budgetDir != "" && continuity.permit(now, status.last, sample, active, func() (string, diskCounters, bool) { return continuity.observe(*socket) }, func() bool { return continuityHeadroom(*prefix, os.ReadFile) }) {
+			until := now.Add(7 * time.Second)
+			if stale := status.last.Add(8 * time.Second); stale.Before(until) {
+				until = stale
+			}
+			if time.Now().Before(until) {
+				decision.target, decision.effective, decision.reason = 1, 1, "storage_continuity"
+				admission.continuityUntil.Store(&until)
+				limit = continuityCapacity
+				continuityTicks++
+			}
+		}
+		admission.capacity.Store(limit)
+		status.send(ctx, c, active, decision.effective)
+		ticks++
+		if ticks%12 == 0 {
+			total := admission.granted.Load()
+			log.Printf("egress_capacity_governor baseline=%d target=%d effective=%d maximum=%d reason=%s", decision.base, decision.target, decision.effective, *workers, decision.reason)
+			if continuityTicks > 0 {
+				log.Printf("egress_storage_continuity ticks=%d", continuityTicks)
+			}
+			continuityTicks = 0
+			log.Printf("egress_admission_metrics capacity=%d active=%d granted=%d empty=%d errors=%d memory_denied=%d", admission.limit(), admission.active.Load(), total-lastReported, admission.empty.Swap(0), admission.errors.Swap(0), admission.denied.Swap(0))
+			lastReported = total
+		}
 		select {
 		case <-ctx.Done():
 		case <-ticker.C:

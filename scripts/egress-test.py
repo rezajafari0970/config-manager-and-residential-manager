@@ -24,11 +24,11 @@ class DiscoveryContracts(unittest.TestCase):
        nonce=f'{wave:016x}{i:016x}'
        rows.append(dict(domain=t['domain'],variant=q['variant'],wave=wave,nonce=nonce,connection=nonce,ip='1.1.1.1',family=4,tls=True,same_stream=True,echo=True,actual_ads=t['role']=='ads'))
      return types.SimpleNamespace(stdout=json.dumps(rows).encode())
-    return types.SimpleNamespace(stdout=b'0')
+    raise AssertionError('unexpected network helper')
   box=Box();pool=types.SimpleNamespace(verify=lambda *a:None,lease=lambda *a:contextlib.nullcontext(box),geo=types.SimpleNamespace(attach=lambda rows:None),network=types.SimpleNamespace(attach=lambda rows:None))
   args=types.SimpleNamespace(prefix='cgt',run_id='abcdef',slot=31)
   req=dict(hash='synthetic',started=int(time.time()*1000),deep=True,accepted=False,plan=dict(driver='xray',variants=[dict(name=v,hash=digest,config=base64.b64encode(config).decode()) for v in ('raw','template')]))
-  with patch.object(driver,'runtime',lambda *a:({},{})),patch.object(driver,'resource_failures',lambda *a:((1,2),(0,0))),patch.object(driver,'diagnostic_delivery',lambda *a:dict(assets=[dict(curl_exit=0,http_status=200,tls_verified=True,complete=True,content_match=True)])):
+  with patch.object(driver,'listener_ready',return_value=True),patch.object(driver,'runtime',lambda *a:({},{})),patch.object(driver,'resource_failures',lambda *a:((1,2),(0,0))),patch.object(driver,'diagnostic_delivery',lambda *a:dict(assets=[dict(curl_exit=0,http_status=200,tls_verified=True,complete=True,content_match=True)])):
    old=driver.investigate(req,args,pool)
    self.assertEqual(old['code'],'measured');self.assertEqual(len(old['checks']),2);self.assertEqual(len(old['evidence']),1);self.assertTrue(old['evidence'][0]['selected_samples']);self.assertEqual(old['evidence'][0]['samples'],[]);self.assertEqual(old['evidence'][0]['waves'],old['waves'])
    with patch.object(driver,'scheduled_health_sample',side_effect=lambda box,v:dict(variant=v)) as sample:
@@ -39,9 +39,44 @@ class DiscoveryContracts(unittest.TestCase):
     self.assertEqual(driver.investigate(req,args,pool)['health'],[dict(variant='raw'),dict(variant='template')])
    calls.clear();req['discovery']=True;new=driver.investigate(req,args,pool)
   self.assertEqual(len(new['checks']),2);self.assertEqual(new['code'],'measured')
-  self.assertEqual(len(new['samples']),6*len(BASE_TARGETS))
+  self.assertEqual(len(new['samples']),6*len([t for t in BASE_TARGETS if t.get('driver')!='https-reachability']))
   self.assertEqual([q['variant'] for q in calls],['raw','template'])
   for q in calls:self.assertEqual(q['waves'],3);self.assertTrue(q['sequential']);self.assertFalse(q['adaptive'])
+class ListenerReadinessContracts(unittest.TestCase):
+ def test_dead_core_cannot_use_another_listener_and_live_core_is_detected(self):
+  import os,socket,subprocess,threading
+  helper=load('egress_listener','egress-listener.py')
+  self.assertEqual((len(helper.RETRY_DELAYS_MS),sum(helper.RETRY_DELAYS_MS),sum(helper.RETRY_DELAYS_MS[:-1])),(30,3000,2900))
+  with socket.socket() as server,subprocess.Popen(['/usr/bin/sleep','10']) as core:
+   server.bind(('127.0.0.1',0));port=server.getsockname()[1]
+   exit_fd=os.pidfd_open(core.pid)
+   try:
+    timer=threading.Timer(.05,server.listen);timer.start()
+    try:self.assertTrue(helper.is_ready(exit_fd,port))
+    finally:timer.join()
+    core.terminate();core.wait(timeout=2)
+    self.assertFalse(helper.is_ready(exit_fd,port))
+   finally:
+    os.close(exit_fd)
+    core.kill()
+ def test_one_namespace_entry_and_pidfd_cleanup_on_helper_failure(self):
+  import os,subprocess
+  from unittest.mock import Mock
+  with subprocess.Popen(['/usr/bin/sleep','10']) as core:
+   try:
+    box=Mock();box.net.side_effect=OSError('namespace_unavailable')
+    with self.assertRaises(OSError):driver.listener_ready(box,core)
+    box.net.assert_called_once()
+    argv=box.net.call_args.args[0]
+    self.assertEqual(argv[:3],['/usr/bin/python3','-I','-S'])
+    self.assertEqual(pathlib.Path(argv[-2]).name,'egress-listener.py')
+    fd=box.net.call_args.kwargs['pass_fds'][0]
+    self.assertEqual(argv[-1],str(fd))
+    with self.assertRaises(OSError):os.fstat(fd)
+    core.kill();core.wait(timeout=2)
+    self.assertFalse(driver.listener_ready(box,core))
+    box.net.assert_called_once()
+   finally:core.kill()
 class SlotIsolationContracts(unittest.TestCase):
  def test_slot_observation_ignores_siblings_and_requires_monotonic_counters(self):
   import types
@@ -68,13 +103,13 @@ class SlotIsolationContracts(unittest.TestCase):
    box=Mock();box.cg=pathlib.Path(directory);events=box.cg/'memory.events';events.write_text('oom 0\noom_kill 0')
    box.launch.return_value.poll.return_value=None
    def respond(args,**kw):
-    if not args[-1].endswith('egress-session.py'):return types.SimpleNamespace(stdout=b'0')
+    if not args[-1].endswith('egress-session.py'):raise AssertionError('unexpected network helper')
     req=json.loads(kw['input'])
     if req['variant']=='template':events.write_text('oom 1\noom_kill 1');raise OSError('fixture interruption')
     return types.SimpleNamespace(stdout=json.dumps([{'wave':1} for _ in range(2*len(BASE_TARGETS))]).encode())
    box.net.side_effect=respond;pool=Mock();pool.lease.side_effect=lambda *a:contextlib.nullcontext(box)
    req=dict(plan=dict(driver='xray',variants=variants),hash=driver.lab.digest(body),started=1,discovery=True)
-   with patch.object(driver,'runtime',return_value=({},{})):
+   with patch.object(driver,'listener_ready',return_value=True),patch.object(driver,'runtime',return_value=({},{})):
     report=driver.investigate(req,types.SimpleNamespace(prefix='cgt'),pool)
    self.assertEqual(report['code'],'local_resource_pressure');self.assertTrue(report['resource_pressure'])
    self.assertEqual(len(report['attempts']),1);self.assertEqual(report['samples'],[])
@@ -161,6 +196,18 @@ class IPv6EchoContracts(unittest.TestCase):
      self.assertEqual(sent[1],b'\x05\x01\x00'+session.socks_target(domain)+b'\x01\xbb')
      for request in sent[2:]:self.assertIn(b'\r\nHost: '+domain.encode()+b'\r\n',request)
 class PerformanceContracts(unittest.TestCase):
+ def test_registry_only_import_does_not_load_session_trust_roots(self):
+  import ssl
+  from unittest.mock import patch
+  with patch.object(ssl,'create_default_context',wraps=ssl.create_default_context) as create:
+   isolated=load('egress_tls_fixture','egress-session.py')
+   isolated.target_registry()
+   create.assert_not_called()
+   context=isolated.tls_context()
+   self.assertIs(isolated.tls_context(),context)
+   self.assertEqual(context.verify_mode,ssl.CERT_REQUIRED)
+   self.assertTrue(context.check_hostname)
+   create.assert_called_once_with()
  def test_safe_repeated_nonframing_header(self):
   async def check():
    r=asyncio.StreamReader();r.feed_data(b'HTTP/1.1 200 OK\r\nSet-Cookie: a=b\r\nSet-Cookie: c=d\r\nContent-Length: 0\r\n\r\n');r.feed_eof()
@@ -200,6 +247,32 @@ class PerformanceContracts(unittest.TestCase):
   b=driver.lab.Sandbox('/tmp/fixture','abcdef',8192+1,prefix='cgt')
   self.assertNotEqual(a.addr,b.addr);self.assertEqual(a.name,'cgeabcdef201f')
 class DispatchContracts(unittest.TestCase):
+ def test_unknown_driver_cannot_lease_a_sandbox_or_create_observations(self):
+  from unittest.mock import Mock
+  for name in (None, 'unregistered', {}):
+   with self.subTest(name=name):
+    pool=Mock()
+    req=dict(plan=dict(driver=name,variants=[{},{}]),hash='fixture',started=1)
+    report=driver.investigate(req,Mock(),pool)
+    self.assertEqual(report['code'],'driver_unavailable');self.assertGreater(report['finished'],0)
+    self.assertFalse(any(report[k] for k in ('attempts','checks','samples','delivery','health','evidence')))
+    self.assertEqual(pool.mock_calls,[])
+    with self.assertRaisesRegex(ValueError,'^driver_unavailable$'):
+     with driver.ResourcePool.lease(None,'/fixture',name):self.fail('unknown engine acquired sandbox')
+    with self.assertRaisesRegex(ValueError,'^driver_unavailable$'):driver.runtime({},name)
+ def test_engine_switches_preserve_commands_and_read_only_mounts(self):
+  box=object.__new__(driver.SessionBox)
+  box.engine=driver.required_engine('sing-box')
+  self.assertEqual(box.core_command(True),['/xray','check','-c','/config.json'])
+  self.assertEqual(box.core_command(False),['/xray','run','-c','/config.json'])
+  loader='/lib64/ld-linux-x86-64.so.2';mounts=['--ro-bind',loader,loader]
+  for name in ('libdl.so.2','libpthread.so.0','libc.so.6'):
+   mounts.extend(['--ro-bind','/usr/lib/x86_64-linux-gnu/'+name,'/lib/x86_64-linux-gnu/'+name])
+  self.assertEqual(box.core_mounts(),mounts)
+  box.engine=driver.required_engine('xray')
+  self.assertEqual(box.core_mounts(),[])
+  for check in (False,True):
+   self.assertEqual(box.core_command(check),driver.lab.Sandbox.core_command(box,check))
  def test_plaintext_capability_dispatch_does_not_downgrade_tls(self):
   import base64
   def plan(address,security):
@@ -228,7 +301,7 @@ class DispatchContracts(unittest.TestCase):
     self.assertEqual(report['code'],expected)
     self.assertEqual([attempt['code'] for attempt in report['attempts']],[expected])
     self.assertEqual(report['samples'],[]);self.assertEqual(report['checks'],[])
-    dns.assert_not_called();box.launch.assert_not_called()
+    dns.assert_not_called();pool.lease.assert_not_called();box.launch.assert_not_called()
  def test_missing_exact_listener_is_one_preflight_result(self):
   import base64,contextlib,types
   from unittest.mock import Mock,patch
@@ -250,7 +323,7 @@ class DispatchContracts(unittest.TestCase):
      report=driver.investigate(req,types.SimpleNamespace(prefix='cgt'),pool)
     self.assertEqual([a['code'] for a in report['attempts']],[expected]);self.assertEqual(report['code'],expected)
     self.assertFalse(any(report[k] for k in ('checks','samples','delivery','health','evidence')))
-    box.launch.assert_not_called();box.net.assert_not_called()
+    pool.lease.assert_not_called();box.launch.assert_not_called();box.net.assert_not_called()
  def test_failed_firewall_update_is_never_cached(self):
   original=driver.lab.Sandbox.policy;calls=[]
   def policy(box,resolved):
@@ -446,6 +519,24 @@ class SchedulingContracts(unittest.TestCase):
    self.assertTrue(driver.scheduling.sequential({'discovery':True},cfg))
   self.assertEqual(driver.observation_budget({'deep':True,'accepted':True}),(3,8,8))
 class OverlapContracts(unittest.TestCase):
+ def test_three_independent_evidence_drivers_overlap_and_join(self):
+  import threading
+  barrier=threading.Barrier(3,timeout=3)
+  started=[]
+  lock=threading.Lock()
+  def stage(name):
+   with lock:started.append(name)
+   barrier.wait()
+   return name
+  rows,delivery,health=driver.overlap_assessment(
+   lambda:[stage('observe')],
+   lambda:{'assets':[stage('delivery')]},
+   lambda:{'providers':[stage('health')]})
+  self.assertEqual(set(started),{'observe','delivery','health'})
+  self.assertEqual(rows,['observe'])
+  self.assertEqual(delivery['assets'],['delivery'])
+  self.assertEqual(health['providers'],['health'])
+
  def test_same_runtime_parallel_join_preserves_both_results(self):
   import threading
   barrier=threading.Barrier(2);finished=threading.Event()

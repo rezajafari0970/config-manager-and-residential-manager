@@ -14,4 +14,6 @@ TimeoutStartSec=180
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
+StateDirectory=config-repair-export-country
+StateDirectoryMode=0755
 ReadWritePaths=/var/lib/config-repair/country /etc/config-repair

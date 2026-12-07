@@ -5,7 +5,8 @@ StartLimitIntervalSec=0
 
 [Service]
 Environment=CONFIG_REPAIR_RESOURCE_DIR=/var/lib/config-repair/resource-budget
-Type=simple
+Type=notify
+TimeoutStartSec=120
 User=config-repair
 Group=config-repair
 ExecStart=/opt/config-repair/current/config-panel -config /etc/config-repair/panel.json

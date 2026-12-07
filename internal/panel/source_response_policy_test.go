@@ -79,7 +79,7 @@ func TestHistoricalSourceResponsePublishesOnlyProvenMembers(t *testing.T) {
 	}
 	for _, url := range []string{bySource, byID, "/output/raw.txt"} {
 		rr := get(url)
-		if rr.Code != 200 || rr.Body.String() != conversionSample || rr.Header().Get("X-Config-Count") != "1" {
+		if rr.Code != 200 || rr.Body.String() != string(expectedUnknownExport(t, []byte(conversionSample))) || rr.Header().Get("X-Config-Count") != "1" {
 			t.Fatal("wrong verified raw", url, rr.Code)
 		}
 	}

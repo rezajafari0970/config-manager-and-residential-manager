@@ -3,11 +3,14 @@ package panel
 import (
 	"context"
 	"encoding/json"
-	"github.com/rezajafari0970/config-manager-and-residential-manager/internal/egress"
 	"net/http"
+	"net/url"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
+
+	"github.com/rezajafari0970/config-manager-and-residential-manager/internal/egress"
 )
 
 func partialProfileReport(j egress.Job) egress.Report {
@@ -49,13 +52,6 @@ func TestPartialProfileCountsAndFourExactExports(t *testing.T) {
 	if err = s.CompleteEgress(ctx, egress.Completion{Job: *j, Report: r}); err != nil {
 		t.Fatal(err)
 	}
-	counts, err := egressProfileSummary(ctx, s.db)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if counts["partial_tested_ads"] != 1 || counts["complete_tested_ads"] != 0 || counts["published"] != 1 || counts["profiles"].(map[string]int)["doubleclick.v1"] != 1 {
-		t.Fatal(counts)
-	}
 	app, err := NewServer(s, "http://127.0.0.1:18191")
 	if err != nil {
 		t.Fatal(err)
@@ -64,10 +60,20 @@ func TestPartialProfileCountsAndFourExactExports(t *testing.T) {
 	if asset.Code != 200 || !strings.Contains(asset.Body.String(), "export function profileDetails") {
 		t.Fatal("profile UI module unavailable", asset.Code)
 	}
+	statsAsset := exportRequest(t, app.Handler(), http.MethodGet, app.origin+"/assets/egress-stats.js")
+	if statsAsset.Code != http.StatusOK || !strings.Contains(statsAsset.Header().Get("Content-Type"), "javascript") || !strings.Contains(statsAsset.Body.String(), "export function aggregateSnapshot") {
+		t.Fatal("residential statistics UI module unavailable", statsAsset.Code)
+	}
 	base := app.origin + "/egress-subscription/" + s.digest("egress-export-v2", "all") + "/"
 	// A single qualifying profile still admits the exact raw and template.
 	partial := exportRequest(t, app.Handler(), "GET", app.origin+"/api/egress?brief=1&view=diagnostics")
 	var state struct {
+		ProfileStats struct {
+			Partial   int `json:"partial_tested_ads"`
+			Complete  int `json:"complete_tested_ads"`
+			Published int
+			Profiles  map[string]int
+		} `json:"profile_stats"`
 		Eligible   int
 		Accounting struct{ Publication map[string]int }
 		Counts     map[string]int
@@ -91,6 +97,9 @@ func TestPartialProfileCountsAndFourExactExports(t *testing.T) {
 		state.Entries[0].State != "RESIDENTIAL" || !state.Entries[0].ResidentialEligible || !state.Entries[0].Published {
 		t.Fatal("qualifying partial split missing from Residential", state, partial.Code)
 	}
+	if counts := state.ProfileStats; counts.Partial != 1 || counts.Complete != 0 || counts.Published != 1 || counts.Profiles["doubleclick.v1"] != 1 {
+		t.Fatal(counts)
+	}
 	entry := state.Entries[0]
 	shared := entry.Network.Shared
 	if state.Accounting.Publication["eligible_with_shared_hosting"] != 1 || state.Accounting.Publication["eligible_network_unattributed"] != 1 ||
@@ -112,9 +121,14 @@ func TestPartialProfileCountsAndFourExactExports(t *testing.T) {
 			rr.Header().Get("X-Egress-Shared-Hosting") != "adservice.google.com=aws, pagead2.googlesyndication.com=aws, www.googleadservices.com=aws" {
 			t.Fatal(f, rr.Code, rr.Body.String())
 		}
+		if rr.Header().Get("X-Content-SHA256") != egress.Hash(rr.Body.Bytes()) || rr.Header().Get("Content-Length") != strconv.Itoa(rr.Body.Len()) {
+			t.Fatal(f, "delivery headers must describe the named body")
+		}
 		if f == "raw.txt" {
-			if strings.TrimSpace(rr.Body.String()) != strings.TrimSpace(string(j.Raw)) {
-				t.Fatal("raw changed")
+			got := strings.TrimSpace(rr.Body.String())
+			u, err := url.Parse(got)
+			if err != nil || u.Fragment != "🇹🇷 Türkiye" || strings.SplitN(got, "#", 2)[0] != strings.SplitN(string(j.Raw), "#", 2)[0] {
+				t.Fatal("wrong URI country name or changed connection")
 			}
 			continue
 		}
@@ -126,9 +140,48 @@ func TestPartialProfileCountsAndFourExactExports(t *testing.T) {
 			}
 			b = values[0]
 		}
-		if egress.Hash([]byte(strings.TrimSpace(string(b)))) != egress.Hash(template) {
-			t.Fatal(f, "exact template changed")
+		var got, expected map[string]json.RawMessage
+		if json.Unmarshal(b, &got) != nil || json.Unmarshal(template, &expected) != nil || string(got["remarks"]) != `"🇹🇷 Türkiye"` {
+			t.Fatal(f, "template country name")
 		}
+		delete(got, "remarks")
+		delete(expected, "remarks")
+		gb, _ := json.Marshal(got)
+		eb, _ := json.Marshal(expected)
+		if string(gb) != string(eb) {
+			t.Fatal(f, "connection settings changed")
+		}
+	}
+	// A still-recent former route is valid policy history, but cannot rename
+	// the current profile. Replacing only the current country must invalidate
+	// the generation even though membership and all historical rows stay fixed.
+	if _, err := s.db.Exec("INSERT INTO egress_countries SELECT hash,'DE',tested,tested FROM egress_jobs WHERE hash=?", j.Hash); err != nil {
+		t.Fatal(err)
+	}
+	valid := exportRequest(t, app.Handler(), "GET", base+"raw.txt")
+	current, err := url.Parse(strings.TrimSpace(valid.Body.String()))
+	if valid.Code != 200 || err != nil || current.Fragment != "🇹🇷 Türkiye" {
+		t.Fatal("historical country superseded the current route")
+	}
+	pinned := valid.Header().Get("X-Egress-Generation")
+	if _, err := s.db.Exec("UPDATE egress_geo_results SET summary=json_set(summary,'$.countries',json_array('DE')) WHERE hash=?", j.Hash); err != nil {
+		t.Fatal(err)
+	}
+	if changed := exportRequest(t, app.Handler(), "GET", base+"raw.txt?generation="+pinned); changed.Code != http.StatusConflict {
+		t.Fatal("stale named generation was served", changed.Code)
+	}
+	fresh := exportRequest(t, app.Handler(), "GET", base+"raw.txt")
+	current, err = url.Parse(strings.TrimSpace(fresh.Body.String()))
+	if fresh.Code != 200 || err != nil || current.Fragment != "🇩🇪 Germany" {
+		t.Fatal("replacement country not published")
+	}
+	if _, err := s.db.Exec("UPDATE egress_geo_results SET checked_at=checked_at-1 WHERE hash=?", j.Hash); err != nil {
+		t.Fatal(err)
+	}
+	unbound := exportRequest(t, app.Handler(), "GET", base+"raw.txt")
+	current, err = url.Parse(strings.TrimSpace(unbound.Body.String()))
+	if unbound.Code != 200 || err != nil || current.Fragment != "🌐 Unknown" {
+		t.Fatal("geolocation from a different route inspection was reused")
 	}
 	// A country observed only on a shared Ads path cannot select this profile.
 	if _, err = s.db.Exec(`UPDATE egress_country_policy SET allowed='["IE"]',revision=revision+1`); err != nil {

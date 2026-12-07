@@ -62,7 +62,7 @@ func TestEgressHealthScheduleRetentionAndRouteLoss(t *testing.T) {
 			t.Fatal(e)
 		}
 		tx, _ := s.db.Begin()
-		if e = s.expireEgress(ctx, tx, egress.Now()); e != nil {
+		if _, e = s.expireEgress(ctx, tx, egress.Now()); e != nil {
 			t.Fatal(e)
 		}
 		tx.Commit()

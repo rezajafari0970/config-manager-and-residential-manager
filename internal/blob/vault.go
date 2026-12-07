@@ -2,6 +2,7 @@
 package blob
 
 import (
+	"bytes"
 	"context"
 	"crypto/aes"
 	"crypto/cipher"
@@ -13,7 +14,6 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -32,8 +32,8 @@ type Vault struct {
 	pins map[string]int
 	// Sweep progress is independent of pins and publication. A bounded pass must
 	// resume after its last attempted entry rather than starve a large tail.
-	sweepMu    sync.Mutex
-	sweepAfter string
+	sweepMu  sync.Mutex
+	sweepDir *os.File
 }
 
 func New(dir string, key []byte) (*Vault, error) {
@@ -59,6 +59,10 @@ func (v *Vault) path(h string) string { return filepath.Join(v.dir, h+".blob") }
 
 // Put pins the resulting file until Release. A DB publication must finish before Release.
 func (v *Vault) Put(ctx context.Context, r io.Reader) (Ref, error) {
+	return v.put(ctx, r, chunkSize)
+}
+
+func (v *Vault) put(ctx context.Context, r io.Reader, bufferSize int) (Ref, error) {
 	f, err := os.CreateTemp(v.dir, ".write-")
 	if err != nil {
 		return Ref{}, err
@@ -75,7 +79,7 @@ func (v *Vault) Put(ctx context.Context, r io.Reader) (Ref, error) {
 		return Ref{}, err
 	}
 	hash := sha256.New()
-	buf := make([]byte, chunkSize)
+	buf := make([]byte, bufferSize)
 	var size int64
 	var sequence uint64
 	input := &sourceReader{Reader: r}
@@ -118,21 +122,8 @@ func (v *Vault) Put(ctx context.Context, r io.Reader) (Ref, error) {
 		return Ref{}, err
 	}
 	ref := Ref{Hash: hex.EncodeToString(hash.Sum(nil)), Size: size}
-	// Reuse only a fully authenticated existing ciphertext. Pin while verifying
-	// outside the mutex; corrupt/truncated files are still healed by atomic rename.
-	v.mu.Lock()
-	existing, openErr := os.Open(v.path(ref.Hash))
-	if openErr == nil {
-		v.pins[ref.Hash]++
-	}
-	v.mu.Unlock()
-	if openErr == nil {
-		checkErr := v.decode(&sourceContextReader{ctx: ctx, Reader: existing}, io.Discard, ref.Hash)
-		existing.Close()
-		if checkErr == nil {
-			return ref, nil
-		}
-		v.Release(ref.Hash)
+	if v.pinVerified(ctx, ref.Hash, io.Discard) {
+		return ref, nil
 	}
 	if err = ctx.Err(); err != nil {
 		return Ref{}, err
@@ -158,6 +149,62 @@ func (v *Vault) Put(ctx context.Context, r io.Reader) (Ref, error) {
 	}
 	return ref, nil
 }
+
+// PutBytes pins known immutable content until Release. For repeated candidates
+// authenticate the existing file before staging another encrypted copy.
+func (v *Vault) PutBytes(ctx context.Context, data []byte) (Ref, error) {
+	if err := ctx.Err(); err != nil {
+		return Ref{}, err
+	}
+	sum := sha256.Sum256(data)
+	ref := Ref{Hash: hex.EncodeToString(sum[:]), Size: int64(len(data))}
+	remaining := expectedBytes(data)
+	if v.pinVerified(ctx, ref.Hash, &remaining) {
+		if len(remaining) == 0 {
+			return ref, nil
+		}
+		v.Release(ref.Hash)
+	}
+	if err := ctx.Err(); err != nil {
+		return Ref{}, err
+	}
+	// A missing or damaged entry uses the same durable atomic repair as a
+	// streaming acquisition, including concurrent duplicate publication.
+	// A known small profile fits into a single unchanged CRV1 chunk. Avoid
+	// allocating a full streaming buffer for each new share URI.
+	return v.put(ctx, bytes.NewReader(data), max(1, min(len(data), chunkSize)))
+}
+
+// Match decoded chunks to the caller's exact bytes without a second buffer.
+type expectedBytes []byte
+
+func (remaining *expectedBytes) Write(p []byte) (int, error) {
+	if len(p) > len(*remaining) || !bytes.Equal((*remaining)[:len(p)], p) {
+		return 0, errors.New("existing blob differs from candidate bytes")
+	}
+	*remaining = (*remaining)[len(p):]
+	return len(p), nil
+}
+
+func (v *Vault) pinVerified(ctx context.Context, hash string, plain io.Writer) bool {
+	v.mu.Lock()
+	existing, err := os.Open(v.path(hash))
+	if err == nil {
+		v.pins[hash]++
+	}
+	v.mu.Unlock()
+	if err != nil {
+		return false
+	}
+	defer existing.Close()
+	// Keep the pin while reading outside the shared GC/publication lock.
+	if v.decode(&sourceContextReader{ctx: ctx, Reader: existing}, plain, hash) == nil {
+		return true
+	}
+	v.Release(hash)
+	return false
+}
+
 func (v *Vault) Release(hash string) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
@@ -170,9 +217,9 @@ func (v *Vault) Open(hash string) (io.ReadCloser, error) {
 	if !validHash(hash) {
 		return nil, os.ErrNotExist
 	}
-	v.mu.Lock()
+	// Opening an immutable inode needs no publication pin. Atomic replacement or
+	// unlink may change the next open, but cannot change an open descriptor.
 	f, err := os.Open(v.path(hash))
-	v.mu.Unlock()
 	if err != nil {
 		return nil, err
 	}
@@ -190,6 +237,7 @@ func (v *Vault) decode(r io.Reader, w io.Writer, expected string) error {
 	}
 	hash := sha256.New()
 	var sequence uint64
+	var chunk []byte
 	for {
 		var length [4]byte
 		if _, err := io.ReadFull(r, length[:]); err != nil {
@@ -199,11 +247,14 @@ func (v *Vault) decode(r io.Reader, w io.Writer, expected string) error {
 		if size < uint32(v.aead.Overhead()) || size > chunkSize+uint32(v.aead.Overhead()) {
 			return errors.New("invalid blob chunk")
 		}
-		data := make([]byte, size)
-		if _, err := io.ReadFull(r, data); err != nil {
+		if cap(chunk) < int(size) {
+			chunk = make([]byte, size)
+		}
+		chunk = chunk[:size]
+		if _, err := io.ReadFull(r, chunk); err != nil {
 			return mandatoryReadError(err)
 		}
-		plain, err := v.aead.Open(nil, nonce(header[4:], sequence), data, header)
+		plain, err := v.aead.Open(chunk[:0], nonce(header[4:], sequence), chunk, header)
 		sequence++
 		if err != nil {
 			return mandatoryReadError(err)
@@ -226,41 +277,67 @@ func (v *Vault) decode(r io.Reader, w io.Writer, expected string) error {
 	}
 }
 
-// Sweep checks database references while holding the same lock as publication pins.
+// CloseSweep releases the directory stream when the collector stops.
+func (v *Vault) CloseSweep() {
+	v.sweepMu.Lock()
+	defer v.sweepMu.Unlock()
+	if v.sweepDir != nil {
+		_ = v.sweepDir.Close()
+		v.sweepDir = nil
+	}
+}
+
+// Sweep checks at most one bounded page. Keeping the directory stream between
+// calls avoids listing and sorting the entire vault for every page.
 func (v *Vault) Sweep(ctx context.Context, referenced func(context.Context, string) (bool, error)) error {
 	v.sweepMu.Lock()
 	defer v.sweepMu.Unlock()
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	entries, err := os.ReadDir(v.dir)
-	if err != nil {
-		return err
-	}
-	// ReadDir is sorted. Wrap once so arrivals before the cursor are visited too.
-	start := sort.Search(len(entries), func(i int) bool { return entries[i].Name() > v.sweepAfter })
-	for i := range entries {
-		if ctx.Err() != nil {
-			return ctx.Err()
+	const maxSweepEntries = 256
+	mayWrap := v.sweepDir != nil
+	seen := make(map[string]bool, maxSweepEntries)
+	for len(seen) < maxSweepEntries {
+		if err := ctx.Err(); err != nil {
+			return err
 		}
-		entry := entries[(start+i)%len(entries)]
-		// An error preserves the file, but must not indefinitely starve its peers.
-		// Every attempted entry is retried after the cursor wraps. Progress can be
-		// lost on restart without changing safety: current reference checks and
-		// pin locking below remain authoritative before every deletion.
-		v.sweepAfter = entry.Name()
+		if v.sweepDir == nil {
+			dir, err := os.Open(v.dir)
+			if err != nil {
+				return err
+			}
+			v.sweepDir = dir
+		}
+		entries, err := v.sweepDir.ReadDir(1)
+		if err != nil {
+			_ = v.sweepDir.Close()
+			v.sweepDir = nil
+			if err != io.EOF {
+				return err
+			}
+			if !mayWrap {
+				return nil
+			}
+			// Entries created behind the directory offset are reconsidered
+			// on the next traversal. Never revisit an entry twice in one call.
+			mayWrap = false
+			continue
+		}
+		entry := entries[0]
+		name := entry.Name()
+		if seen[name] {
+			return nil
+		}
+		seen[name] = true
 		if entry.IsDir() {
 			continue
 		}
-		name := entry.Name()
 		if strings.HasPrefix(name, ".write-") {
 			if info, e := entry.Info(); e == nil && time.Since(info.ModTime()) > time.Hour {
 				_ = os.Remove(filepath.Join(v.dir, name))
 			}
 			continue
 		}
-		hash := strings.TrimSuffix(name, ".blob")
-		if !validHash(hash) {
+		hash, blobName := strings.CutSuffix(name, ".blob")
+		if !blobName || !validHash(hash) {
 			continue
 		}
 		v.mu.Lock()

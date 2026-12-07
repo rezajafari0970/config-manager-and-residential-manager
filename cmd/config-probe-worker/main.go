@@ -5,6 +5,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -14,7 +15,6 @@ import (
 	"github.com/rezajafari0970/config-manager-and-residential-manager/internal/probe"
 	"github.com/rezajafari0970/config-manager-and-residential-manager/internal/repair"
 	"github.com/rezajafari0970/config-manager-and-residential-manager/internal/resources"
-	"github.com/rezajafari0970/config-manager-and-residential-manager/internal/side"
 	"github.com/rezajafari0970/config-manager-and-residential-manager/internal/worker"
 	"io"
 	"log"
@@ -23,6 +23,8 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -35,6 +37,10 @@ type client struct {
 	prepare         func([]byte) probe.Plan
 	poll            *worker.PollGate
 }
+
+type apiStatusError int
+
+func (s apiStatusError) Error() string { return fmt.Sprintf("api_status_%d", int(s)) }
 
 func (c client) call(ctx context.Context, path string, in, out any) error {
 	b, e := json.Marshal(in)
@@ -52,7 +58,7 @@ func (c client) call(ctx context.Context, path string, in, out any) error {
 	}
 	defer res.Body.Close()
 	if res.StatusCode != 200 {
-		return fmt.Errorf("api_status_%d", res.StatusCode)
+		return apiStatusError(res.StatusCode)
 	}
 	if out != nil {
 		return json.NewDecoder(io.LimitReader(res.Body, 4<<20)).Decode(out)
@@ -83,17 +89,32 @@ type admittedQueue struct {
 	budget        reservationDriver
 	release       func()
 	active        *atomic.Int32
+	metrics       *admissionMetrics
+	claimStarted  time.Time
+	retryAfter    time.Duration // owned by this slot's RunSlot goroutine
+}
+
+func (q *admittedQueue) RetryAfter() time.Duration { return q.retryAfter }
+
+type admissionMetrics struct {
+	capacityDenied, memoryDenied, emptyClaims, claimErrors, granted atomic.Uint64
 }
 
 func (q *admittedQueue) Claim(ctx context.Context) (*probe.Job, error) {
+	q.retryAfter = 0
 	capacity := q.governor.Capacity(q.maximum, time.Now())
 	if q.slot > capacity {
+		q.retryAfter = 250 * time.Millisecond
+		if q.metrics != nil {
+			q.metrics.capacityDenied.Add(1)
+		}
 		return nil, nil
 	}
 	var j *probe.Job
 	retryDelay := time.Second
 	if q.poll != nil {
 		if !q.poll.Wait(ctx) {
+			q.retryAfter = 100 * time.Millisecond
 			return nil, nil
 		}
 		defer func() {
@@ -107,41 +128,39 @@ func (q *admittedQueue) Claim(ctx context.Context) (*probe.Job, error) {
 	release := func() {}
 	if q.budget != nil {
 		var ok bool
-		probeBytes := int64(384 * 1024 * 1024)
-		if q.prefix == "/side" {
-			// Side runs one pinned core per identity. Its memory-limited sandbox
-			// pool uses the same admission estimate as the isolated egress pool.
-			probeBytes = 128 * 1024 * 1024
-		}
+		// Measured conversion sandbox groups remain well below this
+		// reservation; the 2 GiB service cgroup and host budget still
+		// independently cap actual parallel memory use.
+		probeBytes := int64(256 * 1024 * 1024)
 		priority, shared := q.budget.(interface{ TryProbe(int64) (func(), bool) })
-		if shared && q.prefix != "/side" {
+		if shared {
 			release, ok = priority.TryProbe(probeBytes)
 		} else {
 			release, ok = q.budget.Try(probeBytes)
-			// Any available slot can represent this process. Idle/over-target
-			// slots do not accumulate large reservations in the shared pool.
-			// Competing due Side jobs may queue one fair permit for this PID
-			// until half the configured slots are active, then borrow spare
-			// capacity. Actual memory and pressure remain authoritative.
-			if !ok && shared && q.prefix == "/side" && q.active != nil && q.active.Load() < int32(min(capacity, max(2, (q.maximum+1)/2))) {
-				var ready bool
-				if err := q.call(ctx, "/ready", nil, &ready); err != nil {
-					return nil, err
-				}
-				if !ready {
-					return nil, nil
-				}
-				release, ok = priority.TryProbe(probeBytes)
-			}
 		}
 		if !ok {
-			if q.prefix == "/side" {
-				retryDelay = 150 * time.Millisecond
+			if q.metrics != nil {
+				q.metrics.memoryDenied.Add(1)
 			}
+			// Resource admission failure is not an empty conversion queue.
+			// Retry shortly after another sandbox releases its permit.
+			retryDelay = 100 * time.Millisecond
+			q.retryAfter = retryDelay
 			return nil, nil
 		}
 	}
+	q.claimStarted = time.Now()
 	e := q.client.call(ctx, "/claim", nil, &j)
+	if q.metrics != nil {
+		switch {
+		case e != nil:
+			q.metrics.claimErrors.Add(1)
+		case j == nil:
+			q.metrics.emptyClaims.Add(1)
+		default:
+			q.metrics.granted.Add(1)
+		}
+	}
 	if e != nil || j == nil {
 		release()
 		j = nil
@@ -158,10 +177,58 @@ func (q *admittedQueue) Claim(ctx context.Context) (*probe.Job, error) {
 
 type helperResult struct {
 	probe.Attempt
-	Attempts []probe.Attempt `json:"attempts"`
+	Attempts       []probe.Attempt `json:"attempts"`
+	CleanupReceipt string          `json:"cleanup_receipt"`
 }
 
-func execute(ctx context.Context, c client, helper, core string, slot int, j probe.Job) {
+// The panel grants two minutes at claim/renewal. Use the local request start
+// and keep ten seconds of margin, including time spent reading the response.
+const usableProbeLease = 110 * time.Second
+
+func (c client) leaseContext(parent context.Context, claimed time.Time, job probe.Job) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithCancel(parent)
+	expires := claimed.Add(usableProbeLease)
+	if !time.Now().Before(expires) {
+		cancel()
+		return ctx, cancel
+	}
+	claim := probe.Job{Hash: job.Hash, Identity: job.Identity, Revision: job.Revision, Token: job.Token}
+	go func() {
+		defer cancel()
+		delay := 20 * time.Second
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(min(delay, time.Until(expires))):
+			}
+			started := time.Now()
+			if !started.Before(expires) {
+				return
+			}
+			callCtx, stop := context.WithTimeout(ctx, min(10*time.Second, expires.Sub(started)))
+			err := c.call(callCtx, "/renew", claim, nil)
+			stop()
+			if err == nil {
+				expires = started.Add(usableProbeLease)
+				delay = 20 * time.Second
+				continue
+			}
+			if errors.Is(err, apiStatusError(http.StatusConflict)) || errors.Is(err, apiStatusError(http.StatusUnprocessableEntity)) {
+				return
+			}
+			delay = 2 * time.Second
+		}
+	}()
+	return ctx, cancel
+}
+
+func execute(ctx context.Context, c client, helper, core string, slot int, j probe.Job, claimed time.Time) {
+	ctx, stopLease := c.leaseContext(ctx, claimed, j)
+	defer stopLease()
+	if ctx.Err() != nil {
+		return
+	}
 	p := c.prepare(j.Raw)
 	code := p.Code
 	if repair.Digest(j.Raw) != j.Hash {
@@ -179,36 +246,10 @@ func execute(ctx context.Context, c client, helper, core string, slot int, j pro
 	r := probe.Result{Identity: j.Identity, Hash: j.Hash, Token: j.Token, Revision: j.Revision, Version: c.version, CoreSHA256: probe.CoreSHA256, Attempt: probe.Attempt{SHA256: j.Hash, Rule: "preparation", Core: "not_run", Connection: "not_run", Code: code}}
 	if len(p.Candidates) > 0 {
 		deadline := time.Duration(len(p.Candidates)*(155+3*j.Settings.TimeoutSeconds)) * time.Second
-		if c.prefix == "/side" {
-			// Bound one identity even when the parser produced several alternate
-			// candidates. An interrupted or timed-out run is never a route verdict.
-			deadline = min(deadline, 3*time.Minute)
-		}
 		jobCtx, cancel := context.WithTimeout(ctx, deadline)
 		defer cancel()
-		done := make(chan struct{})
-		defer close(done)
-		go func() {
-			tick := time.NewTicker(20 * time.Second)
-			defer tick.Stop()
-			for {
-				select {
-				case <-done:
-					return
-				case <-jobCtx.Done():
-					return
-				case <-tick.C:
-					leaseCtx, stop := context.WithTimeout(jobCtx, 10*time.Second)
-					err := c.call(leaseCtx, "/renew", probe.Job{Identity: j.Identity, Hash: j.Hash, Token: j.Token, Revision: j.Revision}, nil)
-					stop()
-					if err != nil {
-						cancel()
-						return
-					}
-				}
-			}
-		}()
-		input, _ := json.Marshal(map[string]any{"plan": p, "timeout": j.Settings.TimeoutSeconds})
+		challenge := rand.Text()
+		input, _ := json.Marshal(map[string]any{"plan": p, "timeout": j.Settings.TimeoutSeconds, "cleanup_challenge": challenge})
 		runID := repair.Digest([]byte(j.Token))[:6]
 		command := exec.CommandContext(jobCtx, "/usr/bin/python3", helper, "--core", core, "--slot", fmt.Sprint(slot), "--run-id", runID)
 		command.Stdin = bytes.NewReader(input)
@@ -218,14 +259,15 @@ func execute(ctx context.Context, c client, helper, core string, slot int, j pro
 		command.Stderr = io.Discard
 		e := command.Run()
 		var h helperResult
-		if e == nil && json.Unmarshal(out.Bytes(), &h) == nil && h.Code != "" {
+		validReply := e == nil && json.Unmarshal(out.Bytes(), &h) == nil && h.Code != ""
+		if validReply {
 			r.Attempt = h.Attempt
 			if r.Engine == "sing-box" {
 				r.CoreSHA256 = native.NativeSHA
 			}
 			r.Attempts = h.Attempts
 			for _, candidate := range p.Candidates {
-				if candidate.SHA256 == h.SHA256 && (c.prefix != "/side" || h.Code == "passed") {
+				if candidate.SHA256 == h.SHA256 {
 					r.Candidate = candidate.Config
 					break
 				}
@@ -237,9 +279,9 @@ func execute(ctx context.Context, c client, helper, core string, slot int, j pro
 				r.Code = "probe_job_timeout"
 			}
 		}
-		// The Side adapter closes its scoped kernel resources before writing
-		// its receipt. Re-run recovery when the process exited abnormally.
-		if c.prefix != "/side" || e != nil || h.Code == "" {
+		// Only the trusted supervisor can confirm that this exact run left no
+		// resources. Legacy, interrupted, or incomplete cleanups get a fresh sweep.
+		if !validReply || jobCtx.Err() != nil || h.CleanupReceipt != fmt.Sprintf("%s:crw%s%x", challenge, runID, 8192+slot) {
 			cleanCtx, stop := context.WithTimeout(context.Background(), 20*time.Second)
 			cleanup := exec.CommandContext(cleanCtx, "/usr/bin/python3", helper, "--cleanup-slot", fmt.Sprint(slot), "--cleanup-run", runID)
 			cleanup.Stdout = io.Discard
@@ -248,17 +290,25 @@ func execute(ctx context.Context, c client, helper, core string, slot int, j pro
 			stop()
 		}
 	}
+	c.complete(ctx, r)
+}
+
+func (c client) complete(ctx context.Context, r probe.Result) {
 	completeCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	for attempt := 0; attempt < 3; attempt++ {
+	for attempt := 0; attempt < 3 && completeCtx.Err() == nil; attempt++ {
 		e := c.call(completeCtx, "/complete", r, nil)
 		if e == nil {
 			return
 		}
-		log.Printf("probe completion deferred: %v", e)
-		if e.Error() == "api_status_409" || e.Error() == "api_status_422" {
+		if errors.Is(e, apiStatusError(http.StatusConflict)) || errors.Is(e, apiStatusError(http.StatusUnprocessableEntity)) {
+			log.Printf("probe completion rejected: %v", e)
 			return
 		}
+		if completeCtx.Err() != nil {
+			return
+		}
+		log.Printf("probe completion deferred: %v", e)
 		select {
 		case <-completeCtx.Done():
 			return
@@ -275,16 +325,22 @@ type laneSettings struct {
 func settingsForLane(name string) (laneSettings, error) {
 	switch name {
 	case "conversion":
-		return laneSettings{"", "probe-one.py", "/run/config-repair-prober.lock", 8}, nil
-	case "side":
-		return laneSettings{"/side", "side-one.py", "/run/config-repair-side.lock", side.MaxWorkers}, nil
+		return laneSettings{"", "probe-one.py", "/run/config-repair-prober.lock", 20}, nil
 	default:
 		return laneSettings{}, errors.New("unknown probe lane")
 	}
 }
 
+func supportedSlotCapacity(out []byte, required int) bool {
+	if len(out) > 16 || required < 1 {
+		return false
+	}
+	n, err := strconv.Atoi(strings.TrimSpace(string(out)))
+	return err == nil && n >= required && n <= 64
+}
+
 func run() error {
-	lane := flag.String("lane", "conversion", "independent queue: conversion or side")
+	lane := flag.String("lane", "conversion", "conversion queue")
 	socket := flag.String("socket", "/var/lib/config-repair/probe.sock", "protected Unix queue socket")
 	helper := flag.String("helper", "", "trusted sandbox driver")
 	core := flag.String("core", "/opt/config-repair/core-26.11.9/xray", "pinned core")
@@ -316,24 +372,32 @@ func run() error {
 	c := client{prefix: config.prefix, http: &http.Client{Transport: &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
 		return (&net.Dialer{}).DialContext(ctx, "unix", *socket)
 	}}, Timeout: 30 * time.Second}, version: convert.Version, prepare: convert.Prepare, poll: &worker.PollGate{}}
-	if config.prefix == "/side" {
-		c.prepare = side.Prepare
-	}
 	slots := config.slots
-	interval := time.Second
+	interval := 100 * time.Millisecond
 	maximumPoll := 2 * time.Second
 	var governor resources.Controller
-	if config.prefix == "/side" {
-		governor.Policy = resources.NetworkProbes{}
-		governor.RecoveryInterval = 2 * time.Second
-		interval = 100 * time.Millisecond
-		maximumPoll = 400 * time.Millisecond
-	}
+	// Conversion executes network-bound TLS/HTTP probes.
+	// Preserve the shared memory and I/O guard while avoiding excessive
+	// throttling from CPU PSI generated by unrelated runnable tasks.
+	governor.Policy = resources.NetworkProbes{}
+	// Network probes are I/O bound: restore admission within seconds after
+	// transient PSI clears, while retaining immediate memory/IO cutoffs.
+	governor.RecoveryInterval = 3 * time.Second
 
 	status := func(state, code string, active int) {
 		sc, cancel := context.WithTimeout(ctx, 5*time.Second)
 		defer cancel()
 		_ = c.call(sc, "/status", probe.WorkerStatus{Status: state, Code: code, Version: c.version, Active: active}, nil)
+	}
+	// Verify the actual Python sandbox's slot namespace/cleanup contract before
+	// granting any work. A Go/Python mismatch is an infrastructure failure,
+	// never evidence that a configuration itself is broken.
+	slotCtx, slotCancel := context.WithTimeout(ctx, 6*time.Second)
+	slotOut, slotErr := exec.CommandContext(slotCtx, "/usr/bin/python3", *helper, "--supported-slots").Output()
+	slotCancel()
+	if slotErr != nil || !supportedSlotCapacity(slotOut, slots) {
+		status("blocked", "probe_slot_contract_mismatch", 0)
+		return errors.New("probe_slot_contract_mismatch")
 	}
 	cleanCtx, cleanCancel := context.WithTimeout(ctx, 30*time.Second)
 	clean := exec.CommandContext(cleanCtx, "/usr/bin/python3", *helper, "--cleanup")
@@ -352,12 +416,13 @@ func run() error {
 		return errors.New("sandbox_preflight_failed")
 	}
 	var active atomic.Int32
+	var metrics admissionMetrics
 	var wg sync.WaitGroup
 	for slot := 1; slot <= slots; slot++ {
 		wg.Add(1)
 		go func(slot int) {
 			defer wg.Done()
-			q := &admittedQueue{client: c, slot: slot, maximum: slots, governor: &governor, active: &active, budget: resources.Budget{Directory: os.Getenv("CONFIG_REPAIR_RESOURCE_DIR")}}
+			q := &admittedQueue{client: c, slot: slot, maximum: slots, governor: &governor, active: &active, metrics: &metrics, budget: resources.Budget{Directory: os.Getenv("CONFIG_REPAIR_RESOURCE_DIR")}}
 			defer func() {
 				if q.release != nil {
 					q.release()
@@ -365,27 +430,26 @@ func run() error {
 			}()
 			worker.RunSlot(ctx, q, func(ctx context.Context, slot int, j probe.Job) {
 				defer func() { q.release(); q.release = nil }()
-				execute(ctx, c, *helper, *core, slot, j)
+				execute(ctx, c, *helper, *core, slot, j, q.claimStarted)
 			}, slot, interval, maximumPoll)
 		}(slot)
 	}
 	tick := time.NewTicker(5 * time.Second)
 	defer tick.Stop()
 	status("running", "", 0)
-	if config.prefix == "/side" {
-		worker.NotifySystemd("READY=1")
-		defer worker.NotifySystemd("STOPPING=1")
-	}
+	var ticks int
 	for {
 		select {
 		case <-ctx.Done():
 			wg.Wait()
 			return nil
 		case <-tick.C:
-			if config.prefix == "/side" {
-				worker.NotifySystemd("WATCHDOG=1")
+			capacity := governor.Capacity(slots, time.Now())
+			status("running", fmt.Sprintf("capacity_%d", capacity), int(active.Load()))
+			ticks++
+			if ticks%12 == 0 {
+				log.Printf("conversion_admission_metrics capacity=%d active=%d granted=%d empty=%d errors=%d memory_denied=%d capacity_denied=%d", capacity, active.Load(), metrics.granted.Swap(0), metrics.emptyClaims.Swap(0), metrics.claimErrors.Swap(0), metrics.memoryDenied.Swap(0), metrics.capacityDenied.Swap(0))
 			}
-			status("running", fmt.Sprintf("capacity_%d", governor.Capacity(slots, time.Now())), int(active.Load()))
 		}
 	}
 }

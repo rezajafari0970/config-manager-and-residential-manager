@@ -17,6 +17,9 @@ import (
 func TestSingleExportsDuringArchivedEgressPolling(t *testing.T) {
 	s := testStore(t)
 	source, expected := newExportSource(t, s, "single-contention", sourceURI(273), sourceURI(274))
+	for h, candidate := range expected {
+		expected[h] = expectedUnknownExport(t, candidate)
+	}
 	job, err := s.ClaimEgress(context.Background())
 	if err != nil || job == nil {
 		t.Fatal("positive fixture", err)
@@ -65,7 +68,7 @@ func TestSingleExportsDuringArchivedEgressPolling(t *testing.T) {
 				rr := httptest.NewRecorder()
 				r := httptest.NewRequest("GET", app.exportURL(scope, true), nil).WithContext(ctx)
 				h.ServeHTTP(rr, r)
-				hash := rr.Header().Get("X-Content-SHA256")
+				hash := rr.Header().Get("X-Candidate-SHA256")
 				turn := rr.Header().Get("X-Export-Cycle") + ":" + hash
 				if rr.Code != 200 || rr.Header().Get("X-Config-Count") != "1" || hash == "" || seen[turn] || !bytes.Equal(bytes.TrimSpace(rr.Body.Bytes()), expected[hash]) {
 					errors <- fmt.Errorf("single export: status=%d count=%s repeated=%v", rr.Code, rr.Header().Get("X-Config-Count"), seen[turn])

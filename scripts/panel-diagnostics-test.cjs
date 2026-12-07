@@ -7,7 +7,7 @@ module.exports=async function(context,origin){
   const response=await route.fetch(),data=await response.json();
   if(data.sources.length){
    const s=data.sources[0];s.state='updated';s.error_code='';s.enabled=true;s.config_count=2;s.content_state='config';
-   data.conversions[s.id]={total:2,ready:0,connected:0,pending:0,blocked:2,repaired:0,issues:{ipv6_only_probe_pending:1,transport_verification_incomplete:1}};
+   data.conversions[s.id]={total:2,ready:0,connected:0,pending:0,blocked:2,repaired:0,coverage:{total:2,policy_unavailable:1,dns_unresolved:1},issues:{ipv6_only_probe_pending:1,transport_verification_incomplete:1}};
    s.fetch_count=++updates;
    if(drop){s.state='error';s.error_code=s.refresh_reason='source_count_drop_pending';s.config_count=148;s.received_count=6;s.receipt_unique=2;s.receipt_new=-1;}
   }
@@ -28,6 +28,27 @@ module.exports=async function(context,origin){
  await page.getByText('افت تعداد پاسخ؛ در حال بررسی دوباره',{exact:true}).waitFor();
  assert.match(await page.locator('.source-count').first().textContent(),/۱۴۸/);
  assert.match(await page.locator('.source-error').first().textContent(),/موجودی قبلی/);
+ const sourceRow=page.locator('.source-row').first();
+ assert.match(await sourceRow.textContent(),/۱ مقصد غیرعمومی/);
+ assert.match(await sourceRow.textContent(),/۱ خطای DNS مقصد/);
+ const detailLink=await sourceRow.locator('a[data-source-panel]').getAttribute('href');
+ const scoped=new URL(detailLink,origin);
+ assert.equal(scoped.searchParams.get('view'),'diagnostics');
+ const sourceID=scoped.searchParams.get('source');
+ assert(sourceID);
+ await page.route('**/api/conversions?*',async route=>{
+  const query=new URL(route.request().url()).searchParams;
+  assert.equal(query.get('source'),sourceID);
+  assert.notEqual(query.get('healthy'),'1');
+  const response=await route.fetch(),data=await response.json();
+  data.entries=[{id:'pending-fixture',family:'vless',current:false,core:'not_run',connection:'not_run',state:'queued',tested:0,expires:Date.now()+60000}];
+  await route.fulfill({response,json:data});
+ });
+ await page.goto(scoped.href);
+ await page.locator('#output-list article').waitFor();
+ assert.match(await page.locator('#output-list').textContent(),/pending-fixt/);
+ assert.equal(await page.locator('#output-list [data-copy]').count(),0);
+ await page.unroute('**/api/conversions?*');
  await page.unroute('**/api/state*');
  const list=await(await context.request.get(origin+'/api/conversions?healthy=1')).json();
  const item=list.entries.find(e=>e.candidate_hash);assert(item);

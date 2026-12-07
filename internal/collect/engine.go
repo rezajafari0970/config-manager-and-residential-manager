@@ -1,7 +1,6 @@
 package collect
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"github.com/rezajafari0970/config-manager-and-residential-manager/internal/protocolpolicy"
@@ -74,6 +73,11 @@ func (e *Engine) Run(ctx context.Context) error {
 	defer tick.Stop()
 	cleanup := time.NewTicker(5 * time.Second)
 	defer cleanup.Stop()
+	// Expiry is latency-sensitive; walking the encrypted vault is not.
+	// A failed sweep retains its cursor and is retried on the next GC turn,
+	// rather than re-scanning the directory every five seconds under load.
+	var lastSweep time.Time
+	defer e.vault.CloseSweep()
 	defer func() {
 		e.mu.Lock()
 		for _, cancel := range e.active {
@@ -91,6 +95,10 @@ func (e *Engine) Run(ctx context.Context) error {
 		case <-e.wake:
 		case <-cleanup.C:
 			if e.cleaning.CompareAndSwap(false, true) {
+				sweep := time.Since(lastSweep) >= time.Minute
+				if sweep {
+					lastSweep = time.Now()
+				}
 				e.wg.Add(1)
 				go func() {
 					defer e.wg.Done()
@@ -100,8 +108,10 @@ func (e *Engine) Run(ctx context.Context) error {
 					if err := e.repo.Expire(cleanctx, time.Now()); err != nil {
 						log.Print("collector expiry will retry")
 					}
-					if err := e.vault.Sweep(cleanctx, e.repo.Referenced); err != nil && ctx.Err() == nil {
-						log.Print("collector file cleanup will retry")
+					if sweep {
+						if err := e.vault.Sweep(cleanctx, e.repo.Referenced); err != nil && ctx.Err() == nil {
+							log.Print("collector file cleanup will retry")
+						}
 					}
 				}()
 			}
@@ -109,22 +119,22 @@ func (e *Engine) Run(ctx context.Context) error {
 	}
 }
 func (e *Engine) dispatch(ctx context.Context) {
-	e.lastTick.Store(time.Now().UnixMilli())
-	settings, err := e.repo.Settings(ctx)
+	now := time.Now()
+	e.lastTick.Store(now.UnixMilli())
+	physical := max(4, runtime.NumCPU()*8)
+	due := physical
+	var settings Settings
+	var err error
+	if repo, ok := e.repo.(DispatchRepository); ok {
+		settings, due, err = repo.DispatchSettings(ctx, now, physical)
+	} else {
+		settings, err = e.repo.Settings(ctx)
+	}
 	if err != nil {
 		log.Print("collector scheduling will retry")
 		return
 	}
-	// Fair bounded admission, independent per-source client/deadline/cancellation.
-	// Capacity is adaptive; it does not limit the number of stored sources/configs.
-	capacity := settings.Concurrency
-	physical := runtime.NumCPU() * 8
-	if physical < 4 {
-		physical = 4
-	}
-	if capacity > physical {
-		capacity = physical
-	}
+	capacity := min(settings.Concurrency, physical)
 	if e.governor != nil {
 		capacity = e.governor.Capacity(capacity, time.Now())
 	}
@@ -142,6 +152,10 @@ func (e *Engine) dispatch(ctx context.Context) {
 		return
 	}
 	e.diskBlocked.Store(false)
+	available = min(available, due)
+	if available <= 0 {
+		return
+	}
 	permits := []func(){}
 	for i := 0; i < available; i++ {
 		release, ok := e.budget.TryCollection(64 * 1024 * 1024)
@@ -304,7 +318,13 @@ func (e *Engine) runJobWithBudgets(parent context.Context, job Job, fetchTimeout
 			if len(diagnostic.Candidate) > 0 && protocolpolicy.Disabled(kind, diagnostic.Candidate) {
 				return false, nil
 			}
-			ref, err := e.vault.Put(ctx, rec)
+			var ref blob.Ref
+			var err error
+			if rec.complete {
+				ref, err = e.vault.PutBytes(ctx, rec.sample)
+			} else {
+				ref, err = e.vault.Put(ctx, rec)
+			}
 			if err != nil {
 				return false, err
 			}
@@ -326,7 +346,7 @@ func (e *Engine) runJobWithBudgets(parent context.Context, job Job, fetchTimeout
 					diagnostic.Candidate = nil
 					diagnostic.CandidateSHA256 = ""
 				} else {
-					candidate, err = e.vault.Put(ctx, bytes.NewReader(diagnostic.Candidate))
+					candidate, err = e.vault.PutBytes(ctx, diagnostic.Candidate)
 					if err != nil {
 						diagnostic.Status = "blocked"
 						diagnostic.Candidate = nil

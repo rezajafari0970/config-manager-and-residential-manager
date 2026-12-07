@@ -120,6 +120,7 @@ func TestHardeningDefinitiveCountsUniqueInputsNotRenewals(t *testing.T) {
 }
 func TestHardeningMigrationPreservesEpochProofAndStickyWithdrawal(t *testing.T) {
 	s := testStore(t)
+	useHistoricalEgressMetricSchema(t, s)
 	ctx := context.Background()
 	newExportSource(t, s, "migration", sourceURI(756))
 	j, _ := s.ClaimEgress(ctx)

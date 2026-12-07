@@ -23,7 +23,8 @@ const dir=process.env.PANEL_TEST_DIR,origin=process.env.PANEL_TEST_ORIGIN||'http
  assert.equal(await page.locator('#output-list article').count(),2);
  const prepared=await context.request.get(origin+'/api/prepared/export?engine=xray');assert.equal(prepared.status(),200);assert.equal((await prepared.json()).length,2);assert.match(prepared.headers()['x-verification-scope'],/exact-core/);
  const c=await(await context.request.get(origin+'/api/conversions?healthy=1')).json();assert.equal(c.entries.length,2);assert.ok(c.entries.every(x=>x.core==='passed'&&x.connection==='passed'));
- const response=await context.request.get(c.export_url);assert.equal(response.status(),200);assert.equal(response.headers()['content-type'],'application/json; charset=utf-8');assert.equal(response.headers()['content-disposition'],'inline');const lines=JSON.parse(await response.text()).map(x=>JSON.stringify(x));assert.equal(lines.length,2);for(const line of lines){const j=JSON.parse(line);assert.equal(j.remarks,'@shenvpn');assert.equal(j.inbounds[0].tag,'socks');const legs=j.outbounds.filter(x=>x.protocol==='freedom'&&x.settings?.redirect);assert.equal(j.inbounds.filter(x=>x.protocol==='dokodemo-door').length,0);assert.equal(j.outbounds.length,4+legs.length);for(const leg of legs){assert(j.outbounds.some(x=>x.streamSettings?.sockopt?.dialerProxy===leg.tag));assert(!j.routing.rules.some(x=>x.outboundTag===leg.tag));assert(leg.settings.redirect.includes(':'))}}
+ assert.deepEqual(await page.locator('#output-list .output-meta b').allTextContents(),c.entries.map(x=>x.export_name));
+ const response=await context.request.get(c.export_url);assert.equal(response.status(),200);assert.equal(response.headers()['content-type'],'application/json; charset=utf-8');assert.equal(response.headers()['content-disposition'],'inline');const lines=JSON.parse(await response.text()).map(x=>JSON.stringify(x));assert.equal(lines.length,2);for(const line of lines){const j=JSON.parse(line);assert.ok(c.entries.some(entry=>entry.export_name===j.remarks));assert.match(j.remarks,/^(?:[\u{1F1E6}-\u{1F1FF}]{2} .+|🌐 (?:Unknown|Multiple Countries))$/u);assert.equal(j.inbounds[0].tag,'socks');const legs=j.outbounds.filter(x=>x.protocol==='freedom'&&x.settings?.redirect);assert.equal(j.inbounds.filter(x=>x.protocol==='dokodemo-door').length,0);assert.equal(j.outbounds.length,4+legs.length);for(const leg of legs){assert(j.outbounds.some(x=>x.streamSettings?.sockopt?.dialerProxy===leg.tag));assert(!j.routing.rules.some(x=>x.outboundTag===leg.tag));assert(leg.settings.redirect.includes(':'))}}
  const families=await(await context.request.get(origin+'/api/conversion/families')).json();assert.equal(families.version,c.version);assert.equal(Object.values(families.families).reduce((n,x)=>n+x.connected,0),2);
 
  // Navigate like a user: an API GET alone cannot detect forced downloads.
@@ -38,8 +39,8 @@ const dir=process.env.PANEL_TEST_DIR,origin=process.env.PANEL_TEST_ORIGIN||'http
  const single=[];
  for(let i=0;i<3;i++){
   const r=await onePage.goto(c.single_export_url,{waitUntil:'domcontentloaded'});assert.equal(r.status(),200);
-  assert.equal(r.headers()['content-type'],'text/plain; charset=utf-8');assert.equal(r.headers()['content-disposition'],'inline');
-  const text=await r.text();assert.equal(await onePage.locator('body').innerText(),text);assert.equal(text.trim().split('\n').length,1);assert.equal(JSON.parse(text).remarks,'@shenvpn');
+  assert.equal(r.headers()['content-type'],'text/plain; charset=utf-8');assert.match(r.headers()['content-disposition'],/^inline(?:;|$)/);
+  const text=await r.text();assert.equal(await onePage.locator('body').innerText(),text);assert.equal(text.trim().split('\n').length,1);assert.ok(c.entries.some(entry=>entry.export_name===JSON.parse(text).remarks));
   single.push({hash:r.headers()['x-content-sha256'],cycle:Number(r.headers()['x-export-cycle'])});
  }
  assert.equal(singleDownloads.length,0);await onePage.close();
@@ -88,15 +89,37 @@ const dir=process.env.PANEL_TEST_DIR,origin=process.env.PANEL_TEST_ORIGIN||'http
   await wait(async()=>(await(await context.request.get(origin+'/api/conversions?healthy=1')).json()).entries.length===2);
   assert.equal((await state()).stats.configs,3);await noOverflow();await page.screenshot({path:dir+'/restored-source.png',fullPage:true});
  }
- await page.goto(origin+'/datacenter');
- await page.waitForFunction(()=>document.querySelectorAll('.network-card').length===19);
- assert.equal(await page.locator('#datacenter-groups .network-card').count(),11);
- assert.equal(await page.locator('#cdn-groups .network-card').count(),7);
- assert.equal(await page.locator('[data-network-copy]').count(),57);
- const network=(await(await context.request.get(origin+'/api/datacenter')).json());
- assert.equal(network.ipv6.inventory_count,0);assert.equal('ip_families' in network,false);assert.equal(await page.locator('#ipv6-group .network-card').count(),1);assert.equal(network.total,3);assert.equal(network.datacenters.reduce((n,g)=>n+g.raw_count,0),2);assert.equal(network.cdns.reduce((n,g)=>n+g.raw_count,0),2);
+ const [networkResponse]=await Promise.all([
+  page.waitForResponse(r=>r.url()===origin+'/api/datacenter' && r.request().method()==='GET'),
+  page.goto(origin+'/datacenter'),
+ ]);
+ const network=await networkResponse.json();
+ await page.waitForFunction(total=>document.querySelector('#network-status').textContent.startsWith(
+  new Intl.NumberFormat('fa-IR').format(total)+' کانفیگ یکتای مجاز در موجودی فعلی دیتاسنتر'),network.total);
+ let copyButtons=0,visibleCards=0;
+ for(const [grid,section,groups] of [
+  ['#datacenter-groups','#datacenter-section',network.datacenters],
+  ['#cdn-groups','#cdn-section',network.cdns],
+  ['#ipv6-group','#ipv6-section',[network.ipv6,network.ipv6_exit]],
+ ]){
+  const visible=groups.filter(group=>group.ready_count>0);
+  assert.deepEqual(await page.locator(grid+' .network-card h4').allTextContents(),visible.map(g=>g.name));
+  assert.equal(await page.locator(section).isVisible(),visible.length>0);
+  visibleCards+=visible.length;
+  for(const g of visible)copyButtons+=1+(g.xray_ready>0?2:0)+(g.native_ready>0?2:0);
+ }
+ assert.equal(await page.locator('[data-network-copy]').count(),copyButtons);
+ assert.equal(await page.locator('#network-empty').isVisible(),visibleCards===0);
+ assert.equal(network.ipv6.inventory_count,0);assert.equal('ip_families' in network,false);assert.equal(network.total,3);
  for(const width of [390,1440]){await page.setViewportSize({width,height:900});await noOverflow();await page.screenshot({path:dir+'/datacenter-'+width+'.png',fullPage:true})}
- const unknown=network.datacenters.find(g=>g.id==='unknown');const rawGroup=await context.request.get(unknown.raw_url),legacyGroup=await context.request.get(unknown.received_url);assert.equal(rawGroup.status(),200);assert.equal(legacyGroup.headers()['x-config-count'],rawGroup.headers()['x-config-count']);assert.equal(await legacyGroup.text(),await rawGroup.text());assert.equal((await context.request.get(unknown.single_url)).status(),200);
+ const unknown=network.datacenters.find(g=>g.id==='unknown');
+ const rawGroup=await context.request.get(unknown.raw_url),legacyGroup=await context.request.get(unknown.received_url);
+ const expectedStatus=unknown.ready_count>0?200:204;
+ assert.equal(rawGroup.status(),expectedStatus);assert.equal(legacyGroup.status(),expectedStatus);
+ assert.equal(rawGroup.headers()['x-config-count'],String(unknown.ready_count));
+ assert.equal(legacyGroup.headers()['x-config-count'],rawGroup.headers()['x-config-count']);
+ assert.equal(await legacyGroup.text(),await rawGroup.text());
+ assert.equal((await context.request.get(unknown.single_url)).status(),unknown.xray_ready>0?200:204);
  await page.setViewportSize({width:390,height:844});await page.locator('#menu-button').click();assert.equal(await page.locator('#nav-drawer a[href="/datacenter"]').count(),1);await page.locator('#nav-drawer [data-close]').click();
  console.error('browser checkpoint: ordinary outputs passed');
  await page.goto(origin+'/setting');await page.waitForFunction(()=>document.querySelector('#probe-concurrency').value!=='');await page.setViewportSize({width:390,height:844});await noOverflow();

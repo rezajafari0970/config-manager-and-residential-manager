@@ -5,7 +5,7 @@ ordinary Output inventory. Residential acceptance, retention, country guards,
 source controls and conversion proof are unchanged. This feature neither creates
 configurations nor changes their existing template.
 
-| Datacenter group | Verified origin ASNs (2026-11-17) |
+| Selected datacenter groups | Verified origin ASNs |
 | --- | --- |
 | Amazon AWS | 16509, 14618, 8987 |
 | Hetzner | 24940, 213230, 212317, 215859 |
@@ -17,55 +17,102 @@ configurations nor changes their existing template.
 | Vultr | 20473 |
 | Akamai Linode | 63949 |
 | Scaleway | 12876 |
+| Tempest Hosting, LLC | 36231 |
+| Light Node Limited | 154177 |
+| Pipe Networks | 49592 |
+| Serva One LTD | 209260 |
+| Cherry Servers | 213896, 16125 |
+| FDCservers.net | 30058 |
+| ColocaTel Inc. | 213438 |
 
-Unknown includes other providers, unresolved destinations, unsupported/chained
-transports, conflicting origins and expired classifications. These ASN labels
-identify the observable entry network operator, not the physical facility,
-reseller, VPN exit or exact cloud product. Google consumer AS15169 is deliberately
-not relabeled Google Cloud without matching its dedicated cloud-prefix feed. Azure AS8075 includes Microsoft's broader network.
+The `tempest` export uses the observed tunnel exit. Two independent HTTPS
+witnesses must agree on the provider, and each contributing address must have
+a single origin of AS36231 and fall in a current prefix from its RIPEstat
+inventory. The classifier refreshes the routing data automatically.
 
-The five positive CDN groups are Cloudflare, Amazon CloudFront, Fastly, Bunny.net
-and ArvanCloud. Official edge-prefix feeds, including IPv6 where published, are
-used instead of treating a display name, SNI or Host header as proof. A CDN match
-sets the datacenter to Unknown: the hidden origin cannot be inferred from its
-edge. `none` means no match in these five current feeds, with a recognized hosting
-network and no known CDN ASN; it is not proof that no other CDN exists. Unresolved,
-ambiguous and uncovered networks have a separate CDN Unknown group.
+The same two-witness and current-prefix checks apply to Light Node, Pipe
+Networks, Serva One, Cherry Servers, FDCservers.net and ColocaTel. Each group
+follows the IPv4 and IPv6 prefixes announced by its registered ASNs.
+Qualified evidence from either Cherry Servers ASN belongs to one export group.
 
-All A/AAAA answers and all supported proxy destinations must agree for a known
-provider. DNS is a five-minute snapshot (not authoritative TTL tracking); a local
-client using different DNS may take another path. RIPEstat network-info supplies
-BGP origin ASN evidence, which itself reflects upstream routing snapshots and
-cannot guarantee instant ownership changes. Each result has an expiry. Expired
-results are immediately excluded from named exports until refreshed.
+## Classifying the two sides of a tunnel
 
-## Modules and bounded work
+The datacenter group identifies the network that announced the observed exit
+IP. The CDN group identifies the edge at the network-facing transport endpoint.
+A configuration can belong to both. The ASN of a CDN edge does not identify a
+server hidden behind it. The remark, HTTP Host and TLS SNI cannot establish
+either attribution.
 
-- `internal/networkclass`: endpoint drivers, official-feed parsers, resolver,
-  ASN driver and conservative evidence classifier; interfaces allow replacement.
-- `internal/panel/network_store.go`: additive schema42, durable cache, two bounded
-  I/O workers, automatic refresh/retry and metadata cleanup. No Xray processes,
-  user-traffic probes, external AI calls or new service are required.
-- `internal/panel/network_http.go`: group summary and independent persistent rounds.
-- `internal/panel/web/datacenter.*`: desktop/mobile management page.
+An exit requires observations from two independent HTTPS services in the same
+verified conversion. Each contributing address needs a single routing origin.
+Providers with a dedicated prefix inventory must also match its current ranges.
+For Google Cloud, a Google ASN must match the Google Cloud service inventory.
+Cloudflare Exit requires the observed address to originate from AS13335 and
+match an operator-published prefix. The exit driver additionally reads
+Cloudflare's geofeed. It uses only the address ranges for network attribution.
+The geofeed cannot establish a CDN ingress, a specific Cloudflare product, or
+the physical location of an origin server.
+Configurations may have multiple independently confirmed exits. An unidentified
+network is recorded as unknown, while missing observations remain pending.
 
-DNS successes cache for five minutes, failures for 30 seconds; ASN successes for
-six hours, failures for one minute. CDN feeds refresh every six hours; failed
-refreshes retry after five minutes while preserving a last-good snapshot for at
-most 24 hours. Each lookup has a deadline; each classification has a 30-second
-budget. Cache metadata without live ownership is pruned; encrypted raw blobs are
-not pinned by this feature. No credentials or complete configurations are sent
-to providers: only public endpoint IPs go to RIPEstat and hostnames to the system
-DNS resolver. Background errors retry without blocking collector startup or HTTP.
+Cloudflare, CloudFront, Fastly, Bunny.net and ArvanCloud have edge-prefix feeds.
+The CloudFront viewer-edge feed selects the GLOBAL region and the CLOUDFRONT
+service from the AWS IPv4 and IPv6 inventories. For providers backed by
+RIPEstat, a route must be visible at the latest observation covered by the
+snapshot. A withdrawn route, a gap between announcements, and an expired
+observation cannot establish a current match.
+Akamai uses an operator-controlled canonical DNS suffix and a matching origin
+ASN. CloudFront and Fastly can also use this combination when their respective
+feeds are unavailable. These rules apply to the actual transport host and all
+its resolved public addresses. Incomplete or conflicting evidence stays
+unclassified. A known group describes the observed edge network. Cached DNS or
+BGP data cannot establish the exact physical facility.
+
+## Assessment, retention and recovery
+
+The collector's canonical identity joins redundant source memberships and
+display-only aliases. On the first authorized endpoint extraction, the same
+database commit records the identity's SHA-256 fingerprint and first timestamp.
+During the configured retention period the worker reuses the encrypted
+endpoint list for DNS and prefix updates. If a link rotates before extraction,
+private intake retains the input reference until its retention deadline.
+
+After natural expiry the fingerprint and first timestamp survive. When the
+identity returns, the worker derives endpoints from the currently authorized
+bytes. The original timestamp governs the first-assessment count, including
+while new metadata is pending. A fingerprint grants no access to inputs,
+classification or publication. Explicit configuration deletion clears the
+selected fingerprints, and deleting all configurations clears this history.
+Upgrade copies timestamps from surviving profiles in bounded pages. An older
+assessment whose profile expired before this upgrade has no recoverable timestamp.
+
+The exit lane consumes the standard worker's existing receipt for the exact
+candidate and runtime. It does not enqueue a new connection test for either an
+expired metadata lookup or an old exit observation. The panel reports when the
+exit was actually observed. An input may have a later health measurement from
+another scheduler, and a fresh receipt supersedes the earlier one. Attribution
+is reevaluated against current routing evidence and valid health and source
+ownership. Losing any required evidence or permission can reduce output counts.
+
+The datacenter dashboard distinguishes all current link-owned identities,
+those excluded by policy, those awaiting their first ingress assessment, and
+those already assessed. The five-minute count uses the first durable ingress
+assessment of each distinct eligible identity in the current or retained
+inventory. A DNS refresh, a prefix update and a health receipt do not increment
+that count. Separate retained counters cover inputs withdrawn from
+the current link inventory during retention. Unsupported input formats contained in a source
+response but rejected by ingestion belong to the source's input diagnostics.
+A CDN match or an initial assessment alone does not grant publication.
 
 ## API and outputs
 
-`GET /api/datacenter` returns all 11 datacenter and 7 CDN groups plus one literal IPv6 card, raw and ready
+`GET /api/datacenter` returns the configured datacenter and visible CDN groups,
+the literal-address and observed-exit IPv6 cards, raw and ready
 counts, token-scoped links, pending count and feed validity. The existing panel's
 access policy applies. See `openapi-network.json` for the additive API contract.
 
-`GET /subscription/network/{axis}/{group}/{token}/raw.txt` preserves original
-healthy configuration bodies and separates them with a newline. `received.txt`
+`GET /subscription/network/{axis}/{group}/{token}/raw.txt` preserves the original
+connection settings and applies the verified country display name to each member. `received.txt`
 serves the same verified members for compatibility. `next.json` returns one current,
 healthy stored Xray template; `native-next.json` returns one native sing-box template.
 `configs.json` and `native.jsonl` expose all verified templates for their engine.
@@ -73,15 +120,14 @@ Usable raw count equals Xray plus native template count. The scopes have indepen
 rounds over canonical identities and reuse the existing exact-byte health proof.
 
 Tokens bind the axis, group and format. HEAD and prefetch do not consume turns.
-Empty groups return 204; missing/corrupt bodies and concurrent eligibility changes
-fail with 503 instead of falling back to another group. Membership, source state,
-expiry, controls and exact conversion proof are rechecked after vault reads.
+For empty groups, raw and rotating exports return HTTP 204. Bulk Xray JSON returns
+HTTP 200 with an empty array, and bulk native JSONL returns HTTP 200 with an empty
+body. Missing or corrupt bodies and concurrent eligibility changes return HTTP 503.
+The final writer checks membership, source state, expiry, controls and exact
+conversion proof after the vault read.
 Global/source rounds use separate tables and remain independent.
 
-Schema42 adds four tables and one index without changing existing rows or the
-conversion/Residential policy epoch. Existing schema41 binaries cannot open it.
-Take matched key/database/blob backups under the deployment lock before upgrade;
-never restore an old database after services have resumed writes.
+The datacenter subsystem initializes its own ingress profiles and exit lookup index when the store opens. The stored tunnel measurement and the version of its network attribution have separate lifetimes.
 
 ## Authoritative sources
 
@@ -100,15 +146,14 @@ never restore an old database after services have resumed writes.
 The page includes one IPv6 card, exposed as `ipv6` in `/api/datacenter` and
 `address/ipv6` in signed network exports. Membership requires explicit, valid
 IPv6 in the configured server address. Domains are excluded even if they resolve
-to AAAA-only addresses. IPv4, mapped IPv4, names such as `ipv6`, DNS servers, SNI,
-inbound/interface addresses and mixed-address profiles do not qualify. Supported
+to AAAA-only addresses. IPv4, mapped IPv4, names such as `ipv6`, DNS servers, SNI and inbound/interface addresses do not qualify. A configuration with both address families qualifies when an actual transport endpoint is an IPv6 literal. Supported
 JSON/json://, VMess and native protocol formats use their actual entry fields.
 
-This is a local syntax predicate cached by immutable raw hash (at most 8192
-booleans). It has no DNS queries, provider requests, queue, background workers,
-expiry or persistent classification records. Existing health results are reused
-for raw, all-template and rotating exports, including the legacy received.txt URL.
-Counts and final writer checks use the same canonical input selection.
+The first datacenter endpoint extraction also records the literal IPv6 flag.
+Subsequent dashboard reads and exports reuse that flag across restarts. A local
+syntax check supplies the flag for legacy inputs awaiting their first assessment.
+The predicate uses the configured transport address and needs no DNS or provider
+lookup. Counts and final export checks select the same canonical identities.
 
 The former four-family UI/API/routes and DNS-family workers are removed. Startup
 unwraps their metadata back to the original provider evidence array and deletes

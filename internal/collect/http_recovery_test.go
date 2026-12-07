@@ -3,6 +3,7 @@ package collect
 import (
 	"bufio"
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"io"
@@ -156,11 +157,15 @@ func TestHTTPBodyRecoveryRetainsTLSVerification(t *testing.T) {
 	d := HTTPDriver{Dial: func(ctx context.Context, network, address string) (net.Conn, error) {
 		return (&net.Dialer{}).DialContext(ctx, network, server.Listener.Addr().String())
 	}}
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	// On a cold trust store, loading the system roots can take longer than a
+	// second. The deadline bounds a hung fixture; success requires a rejected
+	// certificate from the local TLS server.
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	_, err := d.RecoverBody(ctx, Job{URL: "https://8.8.8.8/sub"}, Response{Status: 200, Chunked: true}, io.ErrUnexpectedEOF)
-	if err == nil || !strings.Contains(err.Error(), "certificate") {
-		t.Fatal("untrusted TLS accepted", err)
+	var verification *tls.CertificateVerificationError
+	if !errors.As(err, &verification) {
+		t.Fatalf("expected TLS certificate verification error, got %v", err)
 	}
 }
 

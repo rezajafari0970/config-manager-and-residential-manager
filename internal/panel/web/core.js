@@ -22,9 +22,13 @@ export async function api(path,options={}){
  const timer=setTimeout(cancel,timeout);
  try{
   const response=await fetch(path,{...options,headers,signal:controller.signal,credentials:'same-origin',cache:'no-store'});
-  let data;try{data=await response.json()}catch{throw new Error('پاسخ سرور دریافت نشد؛ دوباره تلاش کنید.')}
-  if(!response.ok){const error=new Error(data.error||'عملیات انجام نشد.');error.status=response.status;throw error}
-  return data
+  if(!response.ok){
+   const data=await response.json().catch(()=>null);
+   const error=new Error(typeof data?.error==='string' ? data.error : 'عملیات انجام نشد.');
+   error.status=response.status;
+   throw error;
+  }
+  try{return await response.json()}catch{throw new Error('پاسخ سرور دریافت نشد؛ دوباره تلاش کنید.')}
  }catch(error){if(controller.signal.aborted)throw new Error('مهلت ارتباط با سرور تمام شد؛ دوباره تلاش کنید.');throw error}
  finally{clearTimeout(timer);signal?.removeEventListener('abort',cancel)}
 }
@@ -36,7 +40,7 @@ export async function verifiedJSON(path){
   const bytes=await r.arrayBuffer();
   const hash=[...new Uint8Array(await crypto.subtle.digest('SHA-256',bytes))].map(v=>v.toString(16).padStart(2,'0')).join('');
   if(hash!==r.headers.get('X-Content-SHA256'))throw new Error('دریافت کامل نشد.');
-  return {hash,text:new TextDecoder('utf-8',{fatal:true}).decode(bytes)};
+  return {candidate:r.headers.get('X-Candidate-SHA256'),text:new TextDecoder('utf-8',{fatal:true}).decode(bytes)};
  }catch(e){if(controller.signal.aborted)throw new Error('مهلت دریافت JSON تمام شد؛ دوباره تلاش کنید.');throw e}
  finally{clearTimeout(timer)}
 }

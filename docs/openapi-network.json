@@ -2,7 +2,7 @@
   "openapi": "3.0.3",
   "info": {
     "title": "Config Manager network grouping API",
-    "version": "2.2.0"
+    "version": "2.5.0"
   },
   "paths": {
     "/api/datacenter": {
@@ -10,7 +10,7 @@
         "summary": "Group counts, scoped export URLs, pending work and feed validity",
         "responses": {
           "200": {
-            "description": "datacenters (11), cdns (7), ipv6 (one literal-server-address group), total received inventory, pending, feeds, now. Only explicit IPv6 server addresses match address/ipv6; domains and DNS answers never match. Each group has inventory_count, coverage, raw_count=ready_count=xray_ready+native_ready and scoped raw/single/all/native/received URLs."
+            "description": "datacenters, cdns, literal ipv6 and observed ipv6_exit groups, total canonical input inventory, pending entry classification, feeds and snapshot time. ingress_coverage.total counts all current link-owned canonical inputs; total=eligible+excluded and eligible=assessed+pending. unsupported and metadata_pending are subsets of assessed. retained_pending and retained_assessed separately count retained inputs outside active source membership. recent_first_assessments counts distinct eligible current or retained identities whose first durable ingress parse was recorded within the last five minutes of the snapshot. Metadata refreshes and tunnel health receipts do not increment it. For datacenter and observed IPv6 groups with publishable outputs, oldest_observed_at and newest_observed_at are actual measurement times in Unix milliseconds. input_coverage describes general conversion attempts. exit_summary counts each input exactly once across verified, multi, unknown and pending. exit_pending_reasons partitions pending across awaiting_general, general_not_passed, general_unavailable, witness_missing, witness_insufficient, lookup_unresolved and awaiting_lookup. Missing reason keys count as zero. Each group has inventory_count, coverage, raw_count=ready_count=xray_ready+native_ready and scoped output URLs. On DC/IPv6 cards route_failures counts measured, unsuccessful service or transfer checks on exact-current candidates. A config can fail more than one check."
           },
           "503": {
             "description": "Store temporarily unavailable"

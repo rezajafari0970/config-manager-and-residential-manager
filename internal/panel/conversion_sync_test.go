@@ -46,6 +46,17 @@ func TestConversionSyncBulkOwnershipAndRetainedProof(t *testing.T) {
 	if err = syncConversions(ctx, tx); err != nil {
 		t.Fatal(err)
 	}
+	// Compare every projected hash, type and size in both directions. The
+	// production rebuild shares the veto sets across current and retained inputs.
+	var missing, extra int
+	if err := tx.QueryRowContext(ctx, `SELECT
+ (SELECT count(*) FROM (SELECT * FROM conversion_work_inputs EXCEPT SELECT * FROM temp.conversion_sync_inputs)),
+ (SELECT count(*) FROM (SELECT * FROM temp.conversion_sync_inputs EXCEPT SELECT * FROM conversion_work_inputs))`).Scan(&missing, &extra); err != nil {
+		t.Fatal(err)
+	}
+	if missing != 0 || extra != 0 {
+		t.Fatalf("bulk ownership delta: missing=%d extra=%d", missing, extra)
+	}
 	if err = tx.Commit(); err != nil {
 		t.Fatal(err)
 	}
@@ -128,5 +139,34 @@ func TestSourceIdentityRecheckPreservesAliasRanking(t *testing.T) {
 		if _, err := s.db.Exec("UPDATE conversion_results SET connection='failed' WHERE hash=?", repair.Digest([]byte(rawA))); err != nil {
 			t.Fatal(err)
 		}
+	}
+}
+
+// Regression: updating a large source must reconcile every exact raw identity
+// without using a stale indexed projection or reclassifying removed members.
+func TestConversionDeltaLargeSourcePreservesAllJobs(t *testing.T) {
+	s := testStore(t)
+	ctx := context.Background()
+	src, _ := s.Save(ctx, "", 0, testSource())
+	const total = 186
+	raws := make([]string, 0, total)
+	for i := 10000; i < 10000+total; i++ {
+		raws = append(raws, sourceURI(i))
+	}
+	commitProbeInputs(t, s, src, raws...)
+	var inputs, jobs int
+	if e := s.db.QueryRow("SELECT count(*) FROM conversion_inputs").Scan(&inputs); e != nil {
+		t.Fatal(e)
+	}
+	if e := s.db.QueryRow("SELECT count(*) FROM conversion_jobs WHERE hash IN (SELECT hash FROM conversion_work_inputs)").Scan(&jobs); e != nil {
+		t.Fatal(e)
+	}
+	if inputs != total || jobs != total {
+		t.Fatalf("large source dropped work: inputs=%d jobs=%d", inputs, jobs)
+	}
+	// Ingestion preserves exact identity when a source is refreshed.
+	commitProbeInputs(t, s, src, raws...)
+	if e := s.db.QueryRow("SELECT count(*) FROM conversion_jobs WHERE hash IN (SELECT hash FROM conversion_work_inputs)").Scan(&jobs); e != nil || jobs != total {
+		t.Fatal("repeat ingestion lost deduped work", jobs, e)
 	}
 }

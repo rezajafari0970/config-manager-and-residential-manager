@@ -21,7 +21,11 @@ const datacenterRejectedFrom = `FROM egress_network_results n
  AND NOT EXISTS(SELECT 1 FROM egress_retirements r WHERE r.hash=u.hash)`
 
 func datacenterRejectedEntries(ctx context.Context, q readQuerier) ([]networkEntry, error) {
-	rows, err := q.QueryContext(ctx, "SELECT u.identity,u.hash "+datacenterRejectedFrom+" ORDER BY u.identity")
+	// A diagnostic veto can outlive its country evidence. Keep its membership
+	// and read only the geolocation bound to the current raw route inspection.
+	rows, err := q.QueryContext(ctx, `SELECT u.identity,u.hash,coalesce((
+ SELECT `+egressExportCountriesSQL+` FROM egress_geo_results g
+ WHERE g.hash=u.hash AND g.checked_at=j.tested), '[]') `+datacenterRejectedFrom+" ORDER BY u.identity")
 	if err != nil {
 		return nil, err
 	}
@@ -29,9 +33,11 @@ func datacenterRejectedEntries(ctx context.Context, q readQuerier) ([]networkEnt
 	var entries []networkEntry
 	for rows.Next() {
 		var row networkEntry
-		if err := rows.Scan(&row.ID, &row.Hash); err != nil {
+		var countries string
+		if err := rows.Scan(&row.ID, &row.Hash, &countries); err != nil {
 			return nil, err
 		}
+		row.ExportCountry = egressExportCountry(countries)
 		entries = append(entries, row)
 	}
 	return entries, rows.Err()

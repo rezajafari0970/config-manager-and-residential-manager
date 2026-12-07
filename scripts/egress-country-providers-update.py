@@ -71,6 +71,11 @@ def iplocate(directory,config):
   entry=dict(name='iplocate-country',lineage='iplocate',driver='sqlite-ranges',path=str(dest.resolve()),sha256=digest,released_at=released,publisher_sha256=match[1],source_url='https://github.com/iplocate/ip-address-databases',commit=sha,license='CC-BY-SA-4.0')
   m['providers']=[x for x in m['providers'] if x['name']!='iplocate-country']+[entry];save_manifest(config,m)
  return {'status':'updated','records':count,'commit':sha,'sha256':digest}
+def publish_export(directory,config):
+ spec=importlib.util.spec_from_file_location('export_country_publish',HERE/'export_country_publish.py')
+ publisher=importlib.util.module_from_spec(spec);spec.loader.exec_module(publisher)
+ publisher.publish(directory,config)
+
 def update(directory,config):
  os.umask(0o077);directory=pathlib.Path(directory);directory.mkdir(parents=True,exist_ok=True,mode=0o700);config=pathlib.Path(config);config.parent.mkdir(parents=True,exist_ok=True,mode=0o700)
  status={}
@@ -84,6 +89,8 @@ def update(directory,config):
   m.update(version='ads-country.v2',geojs=True)
   for e in m['providers']:e.setdefault('lineage','dbip' if e['name']=='dbip-country-lite' else e['name'])
   if m['providers']:save_manifest(config,m)
+  try:publish_export(directory,config);status['export']='ready'
+  except Exception:status['export']='publish_failed_last_good_retained'
   status['checked_at']=int(datetime.datetime.now(datetime.timezone.utc).timestamp()*1000)
   p=directory/'update-status.json';tmp=p.with_suffix('.new');tmp.write_text(json.dumps(status));os.replace(tmp,p)
   # Keep current and one previous dataset per provider; open immutable readers
@@ -95,4 +102,6 @@ def update(directory,config):
     if str(p.resolve()) not in active:p.unlink()
  print(json.dumps(status))
 if __name__=='__main__':
- p=argparse.ArgumentParser();p.add_argument('--directory',default='/var/lib/config-repair/country');p.add_argument('--config',default='/etc/config-repair/egress-country.json');a=p.parse_args();update(a.directory,a.config)
+ p=argparse.ArgumentParser();p.add_argument('--directory',default='/var/lib/config-repair/country');p.add_argument('--config',default='/etc/config-repair/egress-country.json');p.add_argument('--publish-export-only',action='store_true');a=p.parse_args()
+ if a.publish_export_only:publish_export(a.directory,a.config)
+ else:update(a.directory,a.config)

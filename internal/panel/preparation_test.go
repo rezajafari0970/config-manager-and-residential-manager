@@ -7,6 +7,7 @@ import (
 	"github.com/rezajafari0970/config-manager-and-residential-manager/internal/convert"
 	"github.com/rezajafari0970/config-manager-and-residential-manager/internal/repair"
 	"net/http/httptest"
+	"slices"
 	"testing"
 	"time"
 )
@@ -165,5 +166,57 @@ func BenchmarkPreparationBatch200(b *testing.B) {
 		for i := 0; i < 200; i++ {
 			convert.Prepare(raw)
 		}
+	}
+}
+
+func TestPreparationDueMatchesCurrentInputsAcrossBatchSizes(t *testing.T) {
+	for _, total := range []int{4, 17, 32} {
+		t.Run(fmt.Sprint(total), func(t *testing.T) {
+			s := testStore(t)
+			raws := make([]string, total)
+			for i := range raws {
+				raws[i] = sourceURI(700 + i)
+			}
+			ctx := context.Background()
+			id, err := s.Save(ctx, "", 0, testSource())
+			if err != nil {
+				t.Fatal(err)
+			}
+			commitProbeInputs(t, s, id, raws...)
+			if _, err := s.db.Exec(`INSERT INTO input_exclusions(identity,at,hash,manual)
+			  SELECT artifact_id,1,raw_hash,1 FROM memberships ORDER BY artifact_id LIMIT 1`); err != nil {
+				t.Fatal(err)
+			}
+			hashes := func(query string) []string {
+				t.Helper()
+				rows, err := s.db.QueryContext(ctx, query, convert.Version, time.Now().Add(-time.Minute).UnixMilli())
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer rows.Close()
+				var out []string
+				for rows.Next() {
+					var h string
+					if err = rows.Scan(&h); err != nil {
+						t.Fatal(err)
+					}
+					out = append(out, h)
+				}
+				if err = rows.Err(); err != nil {
+					t.Fatal(err)
+				}
+				return out
+			}
+			full := `SELECT i.hash FROM conversion_inputs i ` + preparationJoins + ` WHERE ` + preparationNeeded + ` ORDER BY coalesce(p.prepared,0),i.hash LIMIT 128`
+			wanted := hashes(full)
+			got := hashes(preparationDueSQL)
+			if len(wanted) != total-1 || !slices.Equal(got, wanted) {
+				t.Fatalf("full=%d scoped=%d, expected=%d", len(wanted), len(got), total-1)
+			}
+			prepareAll(t, s)
+			if left := hashes(preparationDueSQL); len(left) != 0 {
+				t.Fatalf("unexpected remaining preparations: %d", len(left))
+			}
+		})
 	}
 }

@@ -107,6 +107,27 @@ func saveConversionEvidence(ctx context.Context, tx *sql.Tx, r probe.Result) err
 	if e != nil {
 		return e
 	}
+	// Only two distinct completed jobs for the same candidate can confirm
+	// unresolved DNS. Attempts within a single sandbox job are not retries.
+	if r.Code == "endpoint_dns_failed" && r.Core == "passed" && r.Connection == "not_run" {
+		for _, a := range r.Attempts {
+			if a.SHA256 != r.SHA256 || a.Core != r.Core || a.Connection != r.Connection || a.Code != r.Code {
+				continue
+			}
+			var repeated bool
+			e = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM conversion_results r JOIN conversion_evidence e ON e.hash=r.hash
+ WHERE r.hash=? AND r.version=? AND r.candidate_hash=? AND r.code='endpoint_dns_failed'
+ AND `+endpointPreflightReceipt+` AND `+matchingEndpointAttempt+`)`, r.Hash, r.Version, r.SHA256).Scan(&repeated)
+			if e != nil {
+				return e
+			}
+			if repeated {
+				_, e = tx.ExecContext(ctx, "UPDATE conversion_evidence SET metadata=json_set(?, '$.dns_retry_confirmed', 1) WHERE hash=?", string(b), r.Hash)
+				return e
+			}
+			break
+		}
+	}
 	_, e = tx.ExecContext(ctx, "INSERT INTO conversion_evidence VALUES(?,?) ON CONFLICT(hash) DO UPDATE SET metadata=excluded.metadata", r.Hash, string(b))
 	return e
 }

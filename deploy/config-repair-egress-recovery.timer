@@ -1,0 +1,11 @@
+[Unit]
+Description=Check Residential admission progress once per minute
+
+[Timer]
+OnBootSec=4min
+OnUnitInactiveSec=60s
+AccuracySec=2s
+Unit=config-repair-egress-recovery.service
+
+[Install]
+WantedBy=timers.target

@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"net/http"
+	"strings"
 
 	"github.com/rezajafari0970/config-manager-and-residential-manager/internal/collect"
 	"github.com/rezajafari0970/config-manager-and-residential-manager/internal/repair"
@@ -33,16 +34,27 @@ func (s *Store) migrateV4() error {
 	}
 	return tx.Commit()
 }
-func saveRepair(ctx context.Context, tx *sql.Tx, item collect.Item) error {
-	if item.Repair.Version == "" {
+func saveRepairs(ctx context.Context, tx *sql.Tx, items []collect.Item) error {
+	args := make([]any, 0, 6*len(items))
+	for _, item := range items {
+		if item.Repair.Version == "" {
+			continue
+		}
+		report, err := json.Marshal(item.Repair)
+		if err != nil {
+			return err
+		}
+		args = append(args, item.Hash, item.Candidate.Hash, item.Candidate.Size, item.Repair.Status, string(report), item.Repair.Version)
+	}
+	if len(args) == 0 {
 		return nil
 	}
-	b, e := json.Marshal(item.Repair)
-	if e != nil {
-		return e
-	}
-	_, e = tx.ExecContext(ctx, `INSERT INTO repairs VALUES(?,?,?,?,?,?) ON CONFLICT(raw_hash) DO UPDATE SET candidate_hash=excluded.candidate_hash,size=excluded.size,status=excluded.status,report=excluded.report,version=excluded.version`, item.Hash, item.Candidate.Hash, item.Candidate.Size, item.Repair.Status, string(b), item.Repair.Version)
-	return e
+	values := strings.TrimSuffix(strings.Repeat("(?,?,?,?,?,?),", len(args)/6), ",")
+	_, err := tx.ExecContext(ctx, `INSERT INTO repairs VALUES `+values+` ON CONFLICT(raw_hash) DO UPDATE SET candidate_hash=excluded.candidate_hash,size=excluded.size,status=excluded.status,report=excluded.report,version=excluded.version
+ WHERE repairs.candidate_hash IS NOT excluded.candidate_hash
+ OR repairs.size IS NOT excluded.size OR repairs.status IS NOT excluded.status
+ OR repairs.report IS NOT excluded.report OR repairs.version IS NOT excluded.version`, args...)
+	return err
 }
 
 // A derived file lives only while its exact original span is still referenced.

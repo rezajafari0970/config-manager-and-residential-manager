@@ -57,7 +57,9 @@ func Profiles() []Profile {
 
 // Deterministic compiled policy identity fences cached receipts after registry
 // or profile changes even if the evaluator implementation version is unchanged.
-func PolicyDigest() string {
+func PolicyDigest() string { return compiledPolicyDigest }
+
+var compiledPolicyDigest = func() string {
 	// Conditional controls only supplement a missing witness. Old receipts
 	// without them retain the same target and qualification contract.
 	var baseline []Target
@@ -73,10 +75,11 @@ func PolicyDigest() string {
 		Delivery []DeliveryTarget
 	}{ProfileVersion, Profiles(), baseline, DeliveryTargets()})
 	return Hash(b)
-}
+}()
 
 func evaluateProfiles(r Report, p Plan, hash string, now int64) Decision {
-	m := ObserveRoutes(r, p, hash, now, Targets())
+	buckets := make(routeSamples)
+	m := observeRoutes(r, p, hash, now, registry, buckets)
 	d := Decision{State: "UNKNOWN", Reason: m.Reason, Route: "UNKNOWN", Scope: m.Scope,
 		CountryConflict: IranCountryConflict(r, p, hash, now), EvidenceProfile: ProfileVersion, PolicyDigest: PolicyDigest(), AdsCoverage: m.Coverage, Domains: m.Domains,
 		Sources: []string{}, ControlSources: []string{}, QualifiedProfiles: []string{}, QualifiedDomains: []string{}}
@@ -127,25 +130,20 @@ func evaluateProfiles(r Report, p Plan, hash string, now int64) Decision {
 	}
 	sort.Strings(d.QualifiedProfiles)
 	sort.Strings(d.QualifiedDomains)
-	connections := connectionCounts(r)
 	sources, controls := map[string]bool{}, map[string]bool{}
 	full := m.Coverage == "ALL_TESTED"
 	for _, v := range p.Variants {
 		for _, t := range registry {
-			waves, attempted := map[int]bool{}, false
-			for _, s := range r.Samples {
-				if s.Variant != v.Name || s.Domain != t.Domain {
-					continue
-				}
-				attempted = true
-				if !routeValid(s, r) || connections[s.Connection] != 1 || s.ActualAds != (t.Role == "ads") {
-					continue
-				}
-				waves[s.Wave] = true
-				if t.Role == "ads" {
-					sources[s.Source] = true
-				} else {
-					controls[s.Source] = true
+			waves := map[int]bool{}
+			group := buckets[routeSampleKey{v.Name, t.Domain}]
+			if group != nil {
+				for _, s := range group.rows {
+					waves[s.Wave] = true
+					if t.Role == "ads" {
+						sources[s.Source] = true
+					} else {
+						controls[s.Source] = true
+					}
 				}
 			}
 			status := "MISSING"
@@ -158,10 +156,10 @@ func evaluateProfiles(r Report, p Plan, hash string, now int64) Decision {
 				}
 			} else if len(waves) >= 2 {
 				status = "CONTROL_OBSERVED"
-			} else if attempted {
+			} else if group != nil {
 				status = "ROUTE_UNOBSERVABLE"
 			}
-			if t.WhenAdsFamily != 0 && !attempted {
+			if t.WhenAdsFamily != 0 && group == nil {
 				continue
 			}
 			if t.WhenAdsFamily == 0 && t.Role == "control" && status != "CONTROL_OBSERVED" {

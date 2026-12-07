@@ -110,11 +110,37 @@ func TestNetworkProbeCapacityAndRecovery(t *testing.T) {
 	}
 	s.sample.AvailableKB = 4096 * 1024
 	s.sample.CPU = 0
-	if got := controller.Capacity(31, now.Add(2*time.Second)); got != 1 {
-		t.Fatal("no gradual recovery", got)
+	if got := controller.Capacity(31, now.Add(2*time.Second)); got != 7 {
+		t.Fatal("network probes did not restore bounded capacity", got)
 	}
 	s.sample.IO = 26
 	if got := controller.Capacity(31, now.Add(4*time.Second)); got != 0 {
 		t.Fatal("critical I/O admitted", got)
+	}
+}
+
+// I/O-bound probes should refill safely after transient CPU PSI clears;
+// generic shared-host workloads retain their slower conservative recovery.
+func TestNetworkProbeFastRecoveryAfterTransientPressure(t *testing.T) {
+	sensor := &fakeSensor{sample: Sample{AvailableKB: 8 * 1024 * 1024, CPU: 92, CPUValid: true, IOValid: true}}
+	g := Controller{Sensor: sensor, Policy: NetworkProbes{}, RecoveryInterval: 3 * time.Second}
+	start := time.Unix(600, 0)
+	if n := g.Capacity(20, start); n != 2 {
+		t.Fatalf("pressure capacity=%d", n)
+	}
+	sensor.sample.CPU = 5
+	for _, step := range []struct{ second, want int }{{2, 2}, {4, 7}, {6, 7}, {8, 12}, {12, 17}, {16, 20}} {
+		if n := g.Capacity(20, start.Add(time.Duration(step.second)*time.Second)); n != step.want {
+			t.Fatalf("second=%d capacity=%d want=%d", step.second, n, step.want)
+		}
+	}
+	sensor.sample.IO = 30
+	if n := g.Capacity(20, start.Add(18*time.Second)); n != 0 {
+		t.Fatalf("IO safety bypassed=%d", n)
+	}
+	sensor.sample.AvailableKB = 300 * 1024
+	sensor.sample.IO = 0
+	if n := g.Capacity(20, start.Add(20*time.Second)); n != 0 {
+		t.Fatalf("memory safety bypassed=%d", n)
 	}
 }

@@ -8,14 +8,6 @@
 
 هر ورودی با یک شناسهٔ مشترک بین منابع ثبت می‌شود. صف بررسی اولیه از دریافت موفق منبع تغذیه می‌شود. دریافت دوبارهٔ همان ورودی، حتی با نام نمایشی دیگر، نتیجهٔ ثبت‌شده را حفظ می‌کند. در ارتقا فقط ورودی‌های جاری با دریافت معتبر اخیر وارد صف اولیه می‌شوند. رزیدنتال پذیرفته‌شده پس از خروج از منبع هم تا زمانی که شرایط سلامت و مسیر را داشته باشد قابل نگهداری است. فاصلهٔ آزمون نگهداری در صفحهٔ Residential از ۱ تا ۶۰ دقیقه تنظیم می‌شود. اعتبار شواهد مسیر و کشور مهلت مستقلی دارد.
 
-## خروجی Side
-
-در صفحهٔ Output، بخش Side نتیجهٔ آزمون‌های گوگل، فیسبوک، اینستاگرام، X، تلگرام، DNS کلودفلر، خروج WARP، آپلود، دانلود و پایداری کوتاه‌مدت را نشان می‌دهد. برای هر سرویس، آزمون پاسخ مشخصی را از داخل کانفیگ می‌سنجد. در شرط WARP باید کلودفلر برای همان جریان، WARP فعال گزارش کند. برای قبولی باید نسخهٔ خام و قالب هر دو آزمون‌ها را بگذرانند. یک بار تأیید شامل چند درخواست شبکه در همان بررسی است.
-
-پس از برقراری اتصال، هر ده آزمون اجرا می‌شود. حتی اگر WARP خاموش باشد، نتیجهٔ آپلود، دانلود و سایر سرویس‌ها ثبت می‌شود. پنل تعداد کانفیگ‌های یکتای تعیین‌تکلیف‌شده در ۱۵ دقیقهٔ اخیر و تعداد مواردی را که برای هر ده شرط نتیجهٔ شبکه دارند نشان می‌دهد. هنگام ارتقا، نتیجه‌های ناقص نسخهٔ قبلی برای کانفیگ‌های موجود در منابع فعال یک‌بار تکمیل می‌شوند.
-
-سه لینک در پنل در دسترس‌اند. `raw.txt` همهٔ ورودی‌های خام پذیرفته‌شده را می‌دهد. `configs.json` آرایهٔ قالب‌های سازگار با Xray و `next.json` هر بار یک قالب از همان مجموعه را می‌دهد. مدت حضور در خروجی تابع زمان نگهداری کانفیگ‌های عادی و عضویت منبع است. پس از انقضای نتیجه، دریافت تکراری همان کانفیگ نتیجهٔ قدیمی را دوباره منتشر نمی‌کند. آخرین نتایج و علت نگذشتن هر شرط در خود بخش Side قابل مشاهده‌اند.
-
 ## نصب با یک دستور
 
 روی **سرور تازه، با کاربر root** اجرا کنید:
@@ -59,8 +51,8 @@ export CMRM_HOST=panel.example.com CMRM_PORT=18443
 اجرای دوبارهٔ همان دستور، نصب متعلق به این پروژه را شناسایی می‌کند؛ کلید، رمز و دیتابیس را نگه می‌دارد. تغییر نسخه با پشتیبانِ متوقف‌شدهٔ داده و تنظیمات انجام می‌شود. نصب‌های قدیمیِ فاقد نشان مالکیت به‌صورت خودکار بازنویسی نمی‌شوند؛ [راهنمای عملیات](docs/OPERATIONS.md) را بخوانید.
 
 ```bash
-systemctl status config-repair config-repair-prober config-repair-egress config-repair-side
-journalctl -u config-repair -u config-repair-prober -u config-repair-egress -u config-repair-side --since '10 minutes ago'
+systemctl status config-repair config-repair-prober config-repair-egress
+journalctl -u config-repair -u config-repair-prober -u config-repair-egress --since '10 minutes ago'
 cat /etc/config-repair/access.txt
 ```
 
@@ -74,6 +66,6 @@ Go 1.27.1، Python 3.11+ و Node.js برای تست‌های JavaScript لازم
 
 ## Datacenter and CDN
 
-The **Datacenter** page adds 10 named hosting providers plus Unknown, five CDN providers, Non-CDN and CDN Unknown. Every group has raw and independently rotating single-template URLs. Classification runs automatically in the background. See [the evidence model and operating limits](docs/DATACENTER.md).
+The **Datacenter** page shows groups with publishable configurations. A configuration may appear under its observed exit provider and its independently verified entry CDN. The Unknown datacenter group holds eligible exits with unrecognized origin networks. Each group offers raw subscriptions and independently rotating templates. Classification runs automatically. See [the evidence model and operating limits](docs/DATACENTER.md).
 
 Preparation and native output: [pipeline contracts](docs/PIPELINE.md) and [OpenAPI](docs/openapi-preparation.json). Preparation runs independently; public templates require fresh exact-byte core and connection proof. Counts reconcile every canonical input, and sing-box output has separate links.

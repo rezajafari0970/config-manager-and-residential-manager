@@ -106,6 +106,23 @@ func TestEgressAccountingPartitionsAndOutputUnits(t *testing.T) {
 		t.Fatal("disabled dispatcher advertised work", queue, renewal)
 	}
 
+	// Withdrawing an accepted representative keeps its one retained identity
+	// in inventory. Two memberships for the same identity still count once.
+	newExportSource(t, s, "accounting-duplicate", sourceURI(251), sourceURI(252), sourceURI(253), sourceURI(254), sourceURI(255), sourceURI(256))
+	exec("DELETE FROM memberships WHERE raw_hash=?", hashes[0])
+	inventory, err = readEgressInventoryCounts(frozen, q)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var withdrawn, retainedWithdrawn int
+	if err := q.QueryRowContext(frozen, `SELECT count(*),count(*) FILTER(WHERE j.ever_accepted=1)
+ FROM egress_inventory j JOIN egress_unique u ON u.hash=j.hash
+ WHERE NOT EXISTS(SELECT 1 FROM memberships m WHERE m.artifact_id=u.identity)`).Scan(&withdrawn, &retainedWithdrawn); err != nil {
+		t.Fatal(err)
+	}
+	if withdrawn != 1 || retainedWithdrawn != 1 || inventory.total != 6 || inventory.withdrawn != withdrawn || inventory.retainedWithdrawn != retainedWithdrawn {
+		t.Fatalf("membership accounting: inventory=%+v independent withdrawal counts=%d/%d", inventory, withdrawn, retainedWithdrawn)
+	}
 }
 
 func TestEgressDueAcceptedUsesReservedEarlyRenewal(t *testing.T) {
@@ -221,7 +238,7 @@ func TestEgressExpiredHoldsStayOutOfResidentialRenewalCounts(t *testing.T) {
 	check(0, 0, 0, 1, 1, 1, 1)
 }
 
-func TestInventoryCountsReadWorkOnceAndUsePartialIndex(t *testing.T) {
+func TestInventoryCountsUseKeyedWorkAndPartialIndex(t *testing.T) {
 	s := testStore(t)
 	ctx := context.Background()
 	frozen, err := freezeEgress(ctx, s.db)
@@ -244,7 +261,8 @@ func TestInventoryCountsReadWorkOnceAndUsePartialIndex(t *testing.T) {
 	}
 	defer rows.Close()
 	var scopeScans int
-	var sparsePartial, keyedWork bool
+	correlated := map[int]bool{}
+	var sparsePartial, keyedWork, scannedJobs bool
 	for rows.Next() {
 		var id, p, n int
 		var detail string
@@ -256,14 +274,18 @@ func TestInventoryCountsReadWorkOnceAndUsePartialIndex(t *testing.T) {
 			scopeScans++
 		case strings.Contains(detail, "USING INDEX egress_partial"):
 			sparsePartial = true
-		case strings.HasPrefix(detail, "SEARCH w ") && strings.Contains(detail, "(hash=?)"):
+		case strings.HasPrefix(detail, "CORRELATED SCALAR SUBQUERY"):
+			correlated[id] = true
+		case correlated[p] && strings.HasPrefix(detail, "SEARCH j ") && strings.Contains(detail, "(hash=?)"):
 			keyedWork = true
+		case detail == "SCAN j" || strings.HasPrefix(detail, "SCAN j "):
+			scannedJobs = true
 		}
 	}
 	if err := rows.Err(); err != nil {
 		t.Fatal(err)
 	}
-	if scopeScans != 2 || !sparsePartial || !keyedWork {
-		t.Fatalf("inventory/work scans=%d partial route index=%t work lookup=%t", scopeScans, sparsePartial, keyedWork)
+	if scopeScans != 1 || !sparsePartial || !keyedWork || scannedJobs {
+		t.Fatalf("inventory scope scans=%d partial route index=%t work lookup=%t full job scan=%t", scopeScans, sparsePartial, keyedWork, scannedJobs)
 	}
 }

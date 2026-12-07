@@ -1,0 +1,19 @@
+[Unit]
+Description=Project disk usage and pressure audit
+After=local-fs.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /opt/config-repair/current/scripts/disk-growth-audit.py
+Nice=19
+IOSchedulingClass=idle
+CPUQuota=10%
+MemoryHigh=768M
+MemoryMax=1G
+TimeoutStartSec=40s
+NoNewPrivileges=true
+ProtectSystem=strict
+StateDirectory=config-repair-disk-audit
+StateDirectoryMode=0700
+ReadWritePaths=/var/log
+PrivateDevices=true

@@ -134,19 +134,176 @@ const ordinaryLeasedAliases = `WITH busy_aliases(hash) AS MATERIALIZED (
 // Use the durable assessment of the collector identity for lane assignment.
 // A returning alias with a prior result still receives any due health or
 // compatibility renewal, without taking another identity's first-probe turn.
-const ordinaryProbeCandidate = ordinaryLeasedAliases + `, ready AS MATERIALIZED (
+var ordinaryProbeCandidate = ordinaryLeasedAliases + `, due AS MATERIALIZED (
+ SELECT hash,revision,next_run,token,lease_until,version FROM conversion_jobs
+ WHERE (token='' OR lease_until<=?1) AND (next_run<=?1 OR version!=?2)
+ AND (token!='' OR ` + endpointRetryAllowed("conversion_jobs.hash", "?1", "?2") + `)
+ ), ready AS NOT MATERIALIZED (
  SELECT i.hash,i.kind,i.size,j.revision,j.next_run,fifo.created,fifo.last_started,
- NOT EXISTS(SELECT 1 FROM egress_owners o JOIN conversion_first_assessed a ON a.identity=o.identity WHERE o.hash=i.hash) AS unmeasured
- FROM temp.conversion_sync_inputs i JOIN conversion_jobs j ON j.hash=i.hash
+ (j.token!='' AND j.lease_until<=?1) AS expired_lease,
+ NOT EXISTS(SELECT 1 FROM egress_owners o JOIN conversion_first_assessed a ON a.identity=o.identity WHERE o.hash=i.hash) AND NOT EXISTS(SELECT 1 FROM conversion_results r WHERE r.hash=i.hash AND r.version=?2 AND ` + endpointPreflightReceipt + `) AS unmeasured,
+ NOT EXISTS(SELECT 1 FROM conversion_results receipt WHERE receipt.hash=i.hash
+  AND NOT (receipt.core='blocked' AND receipt.connection='not_run'
+   AND receipt.code IN ('probe_infrastructure_error','probe_job_timeout','probe_resource_or_signal_failure'))) AS never_tested,
+ (coalesce(fifo.created,0)>?1-86400000 AND fifo.created+600000<=?1 AND coalesce(fifo.last_started,0)=0
+  AND NOT EXISTS(SELECT 1 FROM conversion_results receipt WHERE receipt.hash=i.hash
+  AND NOT (receipt.core='blocked' AND receipt.connection='not_run'
+   AND receipt.code IN ('probe_infrastructure_error','probe_job_timeout','probe_resource_or_signal_failure')))) AS overdue_first
+ FROM due j CROSS JOIN conversion_work_inputs i ON j.hash=i.hash
  LEFT JOIN conversion_schedule fifo ON fifo.hash=j.hash
- WHERE (j.token='' OR j.lease_until<=?1) AND (j.next_run<=?1 OR j.version!=?2)
- AND j.hash NOT IN busy_aliases
+ WHERE j.hash NOT IN busy_aliases
  AND NOT EXISTS(SELECT 1 FROM template_preparations own
  JOIN template_preparations same ON same.candidate_hash=own.candidate_hash AND same.version=own.version AND same.engine=own.engine
  JOIN conversion_jobs busy ON busy.hash=same.hash
  WHERE own.hash=j.hash AND own.candidate_hash!='' AND busy.hash!=j.hash AND busy.token!='' AND busy.lease_until>?1)
- ), turn(maintenance) AS (SELECT coalesce((SELECT CAST(value AS INTEGER) FROM metadata WHERE key='conversion-first-grants'),0)>=3)
- SELECT hash,kind,size,revision,unmeasured FROM ready i CROSS JOIN turn
- ORDER BY (unmeasured=maintenance),
- CASE WHEN unmeasured THEN ` + conversionFirstSourceOrder + ` ELSE 0 END,
- CASE WHEN unmeasured THEN max(coalesce(created,0),coalesce(last_started,0)) ELSE next_run END,hash LIMIT 1`
+ ), turn(maintenance) AS (SELECT coalesce((SELECT CAST(value AS INTEGER) FROM metadata WHERE key='conversion-first-grants'),0)>=7)
+ SELECT hash,kind,size,revision,unmeasured,never_tested FROM ready i CROSS JOIN turn
+ ORDER BY expired_lease DESC,((unmeasured OR never_tested)=maintenance),
+ CASE WHEN (unmeasured OR never_tested) AND EXISTS(
+  SELECT 1 FROM memberships m CROSS JOIN sources src ON src.id=m.source_id AND src.enabled=1
+  CROSS JOIN artifacts a ON a.id=m.artifact_id AND a.expires>?1 WHERE m.raw_hash=i.hash
+  AND NOT EXISTS(SELECT 1 FROM conversion_first_assessed done WHERE done.identity=m.artifact_id)
+ ) THEN 0 WHEN unmeasured THEN 1 WHEN never_tested THEN 2 ELSE 3 END,(never_tested=0),
+ overdue_first DESC,CASE WHEN overdue_first THEN coalesce(created,0) ELSE 0 END,
+ CASE WHEN unmeasured OR never_tested THEN ` + conversionFirstSourceOrder + ` ELSE 0 END,
+ CASE WHEN unmeasured OR never_tested THEN max(coalesce(created,0),coalesce(last_started,0)) ELSE next_run END,hash LIMIT 1`
+
+// Indexed projection keeps the expensive ordinary/retained ownership views
+// out of the candidate ranking hot path. Lease issuance still rechecks them.
+var ordinaryProbeReadyCandidate = ordinaryLeasedAliases + `, due AS MATERIALIZED (
+ SELECT hash,revision,next_run,token,lease_until,version FROM conversion_jobs
+ WHERE (token='' OR lease_until<=?1) AND (next_run<=?1 OR version!=?2)
+ AND (token!='' OR ` + endpointRetryAllowed("conversion_jobs.hash", "?1", "?2") + `)
+ ), ready AS NOT MATERIALIZED (
+ SELECT i.hash,i.kind,i.size,j.revision,j.next_run,fifo.created,fifo.last_started,
+ (j.token!='' AND j.lease_until<=?1) AS expired_lease,
+ NOT EXISTS(SELECT 1 FROM egress_owners o JOIN conversion_first_assessed a ON a.identity=o.identity WHERE o.hash=i.hash) AND NOT EXISTS(SELECT 1 FROM conversion_results r WHERE r.hash=i.hash AND r.version=?2 AND ` + endpointPreflightReceipt + `) AS unmeasured,
+ NOT EXISTS(SELECT 1 FROM conversion_results receipt WHERE receipt.hash=i.hash
+  AND NOT (receipt.core='blocked' AND receipt.connection='not_run'
+   AND receipt.code IN ('probe_infrastructure_error','probe_job_timeout','probe_resource_or_signal_failure'))) AS never_tested,
+ (coalesce(fifo.created,0)>?1-86400000 AND fifo.created+600000<=?1 AND coalesce(fifo.last_started,0)=0
+  AND NOT EXISTS(SELECT 1 FROM conversion_results receipt WHERE receipt.hash=i.hash
+  AND NOT (receipt.core='blocked' AND receipt.connection='not_run'
+   AND receipt.code IN ('probe_infrastructure_error','probe_job_timeout','probe_resource_or_signal_failure')))) AS overdue_first
+ FROM due j CROSS JOIN conversion_ready_queue i ON j.hash=i.hash
+ LEFT JOIN conversion_schedule fifo ON fifo.hash=j.hash
+ WHERE j.hash NOT IN busy_aliases
+ AND NOT EXISTS(SELECT 1 FROM template_preparations own
+ JOIN template_preparations same ON same.candidate_hash=own.candidate_hash AND same.version=own.version AND same.engine=own.engine
+ JOIN conversion_jobs busy ON busy.hash=same.hash
+ WHERE own.hash=j.hash AND own.candidate_hash!='' AND busy.hash!=j.hash AND busy.token!='' AND busy.lease_until>?1)
+ ), turn(maintenance) AS (SELECT coalesce((SELECT CAST(value AS INTEGER) FROM metadata WHERE key='conversion-first-grants'),0)>=7)
+ SELECT hash,kind,size,revision,unmeasured,never_tested FROM ready i CROSS JOIN turn
+ ORDER BY expired_lease DESC,((unmeasured OR never_tested)=maintenance),
+ CASE WHEN (unmeasured OR never_tested) AND EXISTS(
+  SELECT 1 FROM memberships m CROSS JOIN sources src ON src.id=m.source_id AND src.enabled=1
+  CROSS JOIN artifacts a ON a.id=m.artifact_id AND a.expires>?1 WHERE m.raw_hash=i.hash
+  AND NOT EXISTS(SELECT 1 FROM conversion_first_assessed done WHERE done.identity=m.artifact_id)
+ ) THEN 0 WHEN unmeasured THEN 1 WHEN never_tested THEN 2 ELSE 3 END,(never_tested=0),
+ overdue_first DESC,CASE WHEN overdue_first THEN coalesce(created,0) ELSE 0 END,
+ CASE WHEN unmeasured OR never_tested THEN ` + conversionFirstSourceOrder + ` ELSE 0 END,
+ CASE WHEN unmeasured OR never_tested THEN max(coalesce(created,0),coalesce(last_started,0)) ELSE next_run END,hash LIMIT 1`
+
+// Validate one WAL-prefetched candidate after acquiring the writer. The
+// optimistic read never grants a lease: eligibility, ownership and competing
+// canonical aliases are fenced again in this transaction.
+var ordinaryPrefetchedCandidate = `
+SELECT i.kind,i.size,j.revision,
+ NOT EXISTS(SELECT 1 FROM egress_owners o JOIN conversion_first_assessed a ON a.identity=o.identity WHERE o.hash=j.hash)
+ AND NOT EXISTS(SELECT 1 FROM conversion_results r WHERE r.hash=j.hash AND r.version=?3 AND ` + endpointPreflightReceipt + `),
+ NOT EXISTS(SELECT 1 FROM conversion_results receipt WHERE receipt.hash=j.hash
+  AND NOT (receipt.core='blocked' AND receipt.connection='not_run'
+   AND receipt.code IN ('probe_infrastructure_error','probe_job_timeout','probe_resource_or_signal_failure')))
+FROM conversion_jobs j JOIN conversion_ready_queue i ON i.hash=j.hash
+WHERE j.hash=?1
+ AND (j.token='' OR j.lease_until<=?2)
+ AND (j.next_run<=?2 OR j.version!=?3)
+ AND (j.token!='' OR ` + endpointRetryAllowed("j.hash", "?2", "?3") + `)
+ AND NOT EXISTS (
+  SELECT 1 FROM egress_owners owner
+  JOIN egress_owners alias ON alias.identity=owner.identity
+  JOIN conversion_jobs busy ON busy.hash=alias.hash
+  WHERE owner.hash=j.hash AND busy.token!='' AND busy.lease_until>?2)
+ AND NOT EXISTS (
+  SELECT 1 FROM template_preparations own
+  JOIN template_preparations same ON same.candidate_hash=own.candidate_hash AND same.version=own.version AND same.engine=own.engine
+  JOIN conversion_jobs busy ON busy.hash=same.hash
+  WHERE own.hash=j.hash AND own.candidate_hash!='' AND busy.hash!=j.hash AND busy.token!='' AND busy.lease_until>?2)
+`
+
+// Fast first-test lane: select a current live raw which has waited at least ten
+// minutes without any result. This WAL-reader hint does not lease anything.
+// Writer-side ordinaryPrefetchedCandidate and ownership checks remain the sole
+// authorities; a stale hint always falls back to normal fair selection.
+var ordinaryOverdueLiveRaw = `
+SELECT clock.hash FROM conversion_schedule clock INDEXED BY conversion_schedule_fifo
+CROSS JOIN conversion_jobs j ON j.hash=clock.hash
+CROSS JOIN conversion_ready_queue ready ON ready.hash=clock.hash
+WHERE clock.created>?1-86400000 AND clock.created<=?1-600000 AND clock.last_started=0
+ AND j.token='' AND (j.next_run<=?1 OR j.version!=?2)
+ AND NOT EXISTS(SELECT 1 FROM conversion_results receipt WHERE receipt.hash=j.hash)
+ AND coalesce((SELECT CAST(value AS INTEGER) FROM metadata WHERE key='conversion-first-grants'),0)<7
+ AND CASE WHEN EXISTS(SELECT 1 FROM memberships WHERE raw_hash=j.hash)
+ THEN ` + conversionOwnershipScope("j.hash") + " SELECT " + currentConversionMember + `) ELSE 0 END
+ORDER BY clock.created,clock.hash LIMIT 1`
+
+// An old unstarted sandbox is not a failed VPN. Opportunistically renew a
+// fresh source-owned infrastructure failure after the due initial-test lane,
+// retaining the seven-to-one maintenance turn and all writer-side fences.
+// Start with recoverable receipts. A candidate consults just its current
+// owners and their historical aliases, including exclusions on a sibling.
+var ordinaryDueInfrastructure = `
+SELECT receipt.hash FROM conversion_results receipt
+CROSS JOIN conversion_jobs j ON j.hash=receipt.hash
+CROSS JOIN conversion_ready_queue ready ON ready.hash=receipt.hash
+WHERE receipt.core='blocked' AND receipt.connection='not_run' AND receipt.code='probe_infrastructure_error'
+ AND receipt.tested+120000<=?1
+ AND j.token='' AND j.next_run<=?1
+ AND coalesce((SELECT CAST(value AS INTEGER) FROM metadata WHERE key='conversion-first-grants'),0)<7
+ AND EXISTS(SELECT 1 FROM memberships WHERE raw_hash=receipt.hash)
+ AND ` + conversionOwnershipScope("receipt.hash") + ` SELECT ` + currentConversionMemberAt("?1") + `)
+ORDER BY receipt.tested,receipt.hash LIMIT 1`
+
+// First-test indexed lane. Historical turnover can create thousands of due
+// maintenance jobs. When a raw has no receipt, rank just the missing raws,
+// retaining the EXACT same source-turn and FIFO clocks as the full selector.
+// All alias and ownership exclusions are checked again by the writer.
+// Check the receipt before fetching queue and FIFO rows for the few survivors.
+// The presence of an expired lease defers to the authoritative selector,
+// which always reclaims interrupted work before issuing a fresh lease.
+const ordinaryFastUnmeasuredFirst = `
+SELECT j.hash FROM conversion_jobs j
+LEFT JOIN conversion_results receipt ON receipt.hash=j.hash
+CROSS JOIN conversion_ready_queue i ON i.hash=j.hash
+CROSS JOIN conversion_schedule fifo ON fifo.hash=j.hash
+WHERE j.token='' AND (j.next_run<=?1 OR j.version!=?2)
+ AND (
+   receipt.hash IS NULL OR
+   (receipt.core='blocked' AND receipt.connection='not_run'
+    AND receipt.code IN ('probe_infrastructure_error','probe_job_timeout','probe_resource_or_signal_failure'))
+ )
+ AND coalesce((SELECT CAST(value AS INTEGER) FROM metadata WHERE key='conversion-first-grants'),0)<7
+ AND NOT EXISTS(SELECT 1 FROM conversion_jobs expired
+   JOIN conversion_ready_queue ready ON ready.hash=expired.hash
+   WHERE expired.token!='' AND expired.lease_until<=?1)
+ORDER BY ` + conversionFirstSourceOrder + `,
+ max(coalesce(fifo.created,0),coalesce(fifo.last_started,0)),j.hash LIMIT 1`
+
+// Maintenance grant after seven first tests. A current, already assessed raw
+// may be renewed without expanding the historical first-assessment graph.
+// This is an advisory hint only: the writer still checks ownership, aliases,
+// candidate-level leases and current policy before issuing a job.
+var ordinaryFastAssessedMaintenance = `
+SELECT j.hash FROM conversion_jobs j
+JOIN conversion_ready_queue i ON i.hash=j.hash
+JOIN conversion_results r ON r.hash=j.hash
+WHERE j.token='' AND (j.next_run<=?1 OR j.version!=?2)
+ AND coalesce((SELECT CAST(value AS INTEGER) FROM metadata WHERE key='conversion-first-grants'),0)>=7
+ AND ` + endpointRetryAllowed("j.hash", "?1", "?2") + `
+ AND EXISTS(SELECT 1 FROM egress_owners owner
+   JOIN conversion_first_assessed assessed ON assessed.identity=owner.identity
+   WHERE owner.hash=j.hash)
+ AND NOT EXISTS(SELECT 1 FROM conversion_jobs expired
+   JOIN conversion_ready_queue ready ON ready.hash=expired.hash
+   WHERE expired.token!='' AND expired.lease_until<=?1)
+ORDER BY j.next_run,j.hash LIMIT 1`

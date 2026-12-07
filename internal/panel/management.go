@@ -189,6 +189,11 @@ func (s *Store) ManageConfigs(ctx context.Context, b ConfigBatch) (BatchResult, 
 	if e != nil {
 		return result, e
 	}
+	if b.Action == "disable" || b.Action == "delete" {
+		if e = forgetSelectedNetworkIntake(ctx, tx, b.All, b.Action == "delete"); e != nil {
+			return result, e
+		}
+	}
 	if b.Action == "delete" {
 		del := "DELETE FROM conversion_first_backlog"
 		if !b.All {

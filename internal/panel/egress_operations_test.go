@@ -55,7 +55,7 @@ func TestEgressCountersCommitOnceSurviveCleanupAndRestart(t *testing.T) {
 	}
 	s.db.Exec("UPDATE egress_events SET at=1")
 	tx, _ := s.db.Begin()
-	if err = s.expireEgress(ctx, tx, egress.Now()); err != nil {
+	if _, err = s.expireEgress(ctx, tx, egress.Now()); err != nil {
 		t.Fatal(err)
 	}
 	tx.Commit()

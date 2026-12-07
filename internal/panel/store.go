@@ -23,48 +23,77 @@ import (
 )
 
 type Store struct {
+	backgroundIO        *backgroundStoragePressure
 	allowedProtocols    protocolHashCache // verified immutable configuration content only
 	protocolRetirements sync.Map          // in-flight retirement of a forbidden blob
 	literalIPv6         literalIPv6Cache
+	networkProofs       networkReceiptCache
+	networkEntryWake    chan struct{}
 	db                  *sql.DB
 	readDB              *sql.DB
 	workerReadDB        *sql.DB
 	claimOnce           sync.Once
 	claimSlot           chan struct{}
+	egressRanks         operationAdmission // FIFO from Residential ranking through lease commit.
+	egressCompletions   chan struct{}      // Bound fully decoded worker envelopes, including those waiting to commit.
 	operations          operationAdmission
 	aead                cipher.AEAD
 	key                 []byte
 	vault               *blob.Vault
 	renewalTurn         atomic.Uint64
+	egressQueries       egressReadStatements
+	egressReadyMu       sync.Mutex
+	egressReadyAt       int64
+	egressReadyValue    bool
+	egressReadyRefresh  chan struct{}
 	rotationMu          sync.Mutex
 	rotationLocks       map[string]*rotationLock
 }
 
-const currentSchemaVersion = 57
+const currentSchemaVersion = 61
 
+// Open creates a new store when needed. Provisioning and isolated fixtures use it.
 func Open(path string, key []byte) (*Store, error) {
+	return openStore(path, key, false, "")
+}
+
+// OpenExisting never creates a missing store or initializes an empty SQLite file.
+// Verify the bound identity on the writer connection before issuing any write.
+func OpenExisting(path string, key []byte, identity string) (*Store, error) {
+	if identity == "" {
+		return nil, errors.New("existing database identity required")
+	}
+	return openStore(path, key, true, identity)
+}
+
+func openStore(path string, key []byte, existing bool, identity string) (*Store, error) {
 	if len(key) != 32 || !filepath.IsAbs(path) {
 		return nil, errors.New("absolute database path and 32-byte key required")
 	}
-	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
-		return nil, err
+	if !existing {
+		if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+			return nil, err
+		}
 	}
 	if info, err := os.Stat(filepath.Dir(path)); err != nil || info.Mode().Perm()&0077 != 0 {
 		return nil, errors.New("database directory must be private (0700)")
 	}
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0600)
+	flags := os.O_RDWR
+	if !existing {
+		flags |= os.O_CREATE
+	}
+	f, err := os.OpenFile(path, flags, 0600)
 	if err != nil {
 		return nil, err
 	}
 	f.Close()
-	if err = os.Chmod(path, 0600); err != nil {
-		return nil, err
-	}
+
 	// database/sql may replace a connection after cancellation. Connection-local
 	// pragmas must therefore be part of the DSN, not only issued once at Open.
 	dsn := url.URL{Scheme: "file", Path: path}
 	params := url.Values{}
-	for _, pragma := range []string{"foreign_keys(1)", "busy_timeout(5000)", "synchronous(FULL)"} {
+	params.Set("mode", "rw")
+	for _, pragma := range []string{"foreign_keys(1)", "busy_timeout(5000)", "synchronous(NORMAL)"} {
 		params.Add("_pragma", pragma)
 	}
 	dsn.RawQuery = params.Encode()
@@ -75,7 +104,8 @@ func Open(path string, key []byte) (*Store, error) {
 	db.SetMaxOpenConns(1)
 	block, _ := aes.NewCipher(key)
 	aead, _ := cipher.NewGCM(block)
-	s := &Store{db: db, aead: aead, key: append([]byte(nil), key...)}
+	s := &Store{db: db, aead: aead, key: append([]byte(nil), key...), egressCompletions: make(chan struct{}, 2)}
+	s.networkEntryWake = make(chan struct{}, 1)
 	success := false
 	defer func() {
 		if !success {
@@ -88,7 +118,20 @@ func Open(path string, key []byte) (*Store, error) {
 			db.Close()
 		}
 	}()
-	for _, q := range []string{"PRAGMA journal_mode=WAL", "PRAGMA synchronous=FULL", "PRAGMA busy_timeout=5000", "PRAGMA foreign_keys=ON"} {
+	if existing {
+		s.backgroundIO = &backgroundStoragePressure{entryDatabase: path}
+		actual, err := readDatabaseIdentity(db, key)
+		if err != nil {
+			return nil, fmt.Errorf("cannot verify provisioned database: %w", err)
+		}
+		if actual != identity {
+			return nil, errors.New("configured database identity differs from its protected binding")
+		}
+	}
+	if err = os.Chmod(path, 0600); err != nil {
+		return nil, err
+	}
+	for _, q := range []string{"PRAGMA journal_mode=WAL", "PRAGMA synchronous=NORMAL", "PRAGMA busy_timeout=5000", "PRAGMA foreign_keys=ON"} {
 		if _, err = db.Exec(q); err != nil {
 			return nil, err
 		}
@@ -135,6 +178,11 @@ PRAGMA user_version=1;`)
 	}
 	if err != nil {
 		return nil, fmt.Errorf("database key verification failed: %w", err)
+	}
+	if version > 0 && version < currentSchemaVersion {
+		if err = s.detachNetworkEntryCleanup(); err != nil {
+			return nil, err
+		}
 	}
 	if err = s.migrateV2(); err != nil {
 		return nil, err
@@ -300,7 +348,44 @@ PRAGMA user_version=1;`)
 	if err = s.migrateV57(); err != nil {
 		return nil, err
 	}
-	if err = ensureSideDispatch(s.db); err != nil {
+	if err = s.migrateV58(); err != nil {
+		return nil, err
+	}
+	if err = s.migrateV59(); err != nil {
+		return nil, err
+	}
+	if err = s.migrateV60(); err != nil {
+		return nil, err
+	}
+	if err = s.migrateV61(); err != nil {
+		return nil, err
+	}
+	if err = s.ensureEgressClaimReserve(); err != nil {
+		return nil, err
+	}
+	if err = s.ensureEgressMetricIntegrity(); err != nil {
+		return nil, err
+	}
+	if err = s.ensureNetworkEntrySchema(); err != nil {
+		return nil, err
+	}
+	if err = s.ensureNetworkExitSchema(); err != nil {
+		return nil, err
+	}
+	if err = s.optimizeConversionFirstScope(); err != nil {
+		return nil, err
+	}
+	if err = s.optimizeConversionWorkInputs(); err != nil {
+		return nil, err
+	}
+	if err = s.ensureConversionScheduleTrigger(); err != nil {
+		return nil, err
+	}
+	if err = s.ensureConversionReadyQueue(); err != nil {
+		return nil, err
+	}
+	// Replay live, untested jobs once after fixing the 8-slot sandbox contract.
+	if err = s.scheduleProbeSlotRepairBackfill(); err != nil {
 		return nil, err
 	}
 	// Reconcile transient children left by older connections with foreign keys
@@ -335,8 +420,13 @@ PRAGMA user_version=1;`)
 	if err != nil {
 		return nil, err
 	}
-	s.workerReadDB.SetMaxOpenConns(2)
-	s.workerReadDB.SetMaxIdleConns(2)
+	// Conversion and Residential claim ranks run concurrently against WAL,
+	// independent of the single authoritative writer. Two readers caused
+	// multi-second queueing behind unrelated ranking scans; six is bounded
+	// below the eight server CPUs and does not increase write concurrency.
+	const queueWALReaders = 6
+	s.workerReadDB.SetMaxOpenConns(queueWALReaders)
+	s.workerReadDB.SetMaxIdleConns(queueWALReaders)
 	if err = s.workerReadDB.Ping(); err != nil {
 		return nil, err
 	}
@@ -344,9 +434,9 @@ PRAGMA user_version=1;`)
 	return s, nil
 }
 func (s *Store) Close() error {
-	var err error
+	err := s.egressQueries.close()
 	if s.workerReadDB != nil {
-		err = s.workerReadDB.Close()
+		err = errors.Join(err, s.workerReadDB.Close())
 	}
 	if s.readDB != nil {
 		err = errors.Join(err, s.readDB.Close())

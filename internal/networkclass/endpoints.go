@@ -1,10 +1,11 @@
 package networkclass
 
 import (
-	"encoding/base64"
+	"bytes"
 	"encoding/json"
 	"errors"
 	"net"
+	"net/netip"
 	"sort"
 	"strings"
 
@@ -15,48 +16,49 @@ import (
 // Endpoints reads transport destinations, never display names, TLS SNI, Host,
 // DNS or routing destinations. Chained/unsupported transports fail closed.
 func Endpoints(raw []byte) ([]string, error) {
+	if err := admitEndpointProfile(raw); err != nil {
+		return nil, err
+	}
+	return admittedEndpoints(raw)
+}
+
+func admitEndpointProfile(raw []byte) error {
 	if len(raw) > 4<<20 {
-		return nil, errors.New("oversized endpoint")
+		return errors.New("oversized endpoint")
 	}
 	if protocolpolicy.Disabled("", raw) {
-		return nil, errors.New(protocolpolicy.Code)
+		return errors.New(protocolpolicy.Code)
 	}
-	s := strings.TrimSpace(string(raw))
-	lower := strings.ToLower(s)
-	if strings.HasPrefix(lower, "json://") {
-		v := s[7:]
-		for _, enc := range []*base64.Encoding{base64.StdEncoding, base64.RawStdEncoding, base64.URLEncoding, base64.RawURLEncoding} {
-			if b, e := enc.DecodeString(v); e == nil {
-				s = string(b)
-				raw = b
-				break
-			}
-		}
+	return nil
+}
+
+func admittedEndpoints(raw []byte) ([]string, error) {
+	// Use the same JSON-envelope decoding rules as the transport driver, including
+	// base64/percent-wrapped JSON. Do not treat URI labels as endpoints.
+	decoded, err := probe.DecodeEnvelope(raw)
+	if err != nil {
+		return nil, err
 	}
 	var root map[string]any
-	if json.Unmarshal([]byte(s), &root) != nil {
-		p := probe.Prepare(raw)
+	if !bytes.HasPrefix(decoded, []byte("{")) || json.Unmarshal(decoded, &root) != nil {
+		p := probe.Prepare(decoded)
 		if len(p.Candidates) == 0 {
 			return nil, errors.New("unsupported endpoint")
 		}
-		if e := json.Unmarshal(p.Candidates[0].Config, &root); e != nil {
-			return nil, e
+		if err := json.Unmarshal(p.Candidates[0].Config, &root); err != nil {
+			return nil, err
 		}
 	}
 	endpoints := map[string]bool{}
 	bad := false
 	add := func(v any) {
 		h, ok := v.(string)
-		h = strings.TrimSpace(h)
-		if !ok || h == "" {
+		host := normalizeHost(h)
+		if !ok || host == "" {
 			bad = true
 			return
 		}
-		if strings.ContainsAny(h, " /\\\t\r\n") {
-			bad = true
-			return
-		}
-		endpoints[strings.Trim(h, "[]")] = true
+		endpoints[host] = true
 	}
 	obs, ok := root["outbounds"].([]any)
 	if native, yes := root["endpoints"].([]any); yes {
@@ -116,7 +118,11 @@ func Endpoints(raw []byte) ([]string, error) {
 			}
 			for _, peer := range peers {
 				p, _ := peer.(map[string]any)
-				add(p["server"])
+				host := p["address"]
+				if host == nil {
+					host = p["server"]
+				}
+				add(host)
 			}
 			continue
 		}
@@ -159,4 +165,37 @@ func Endpoints(raw []byte) ([]string, error) {
 	}
 	sort.Strings(out)
 	return out, nil
+}
+
+// Normalize only the transport's DNS/IP destination. Reject search-list names,
+// malformed address literals and scoped interface addresses before DNS lookup.
+func normalizeHost(h string) string {
+	h = strings.TrimSpace(h)
+	if strings.HasPrefix(h, "[") && strings.HasSuffix(h, "]") {
+		h = h[1 : len(h)-1]
+		if ip, e := netip.ParseAddr(h); e != nil || !ip.Is6() {
+			return ""
+		}
+	}
+	if ip, e := netip.ParseAddr(h); e == nil {
+		if ip.Zone() != "" {
+			return ""
+		}
+		return ip.Unmap().String()
+	}
+	h = strings.ToLower(strings.TrimSuffix(h, "."))
+	if len(h) > 253 || !strings.Contains(h, ".") || strings.HasSuffix(h, ".localhost") {
+		return ""
+	}
+	for _, s := range strings.Split(h, ".") {
+		if len(s) == 0 || len(s) > 63 || s[0] == '-' || s[len(s)-1] == '-' {
+			return ""
+		}
+		for _, c := range s {
+			if !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '-') {
+				return ""
+			}
+		}
+	}
+	return h
 }

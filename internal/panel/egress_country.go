@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"github.com/rezajafari0970/config-manager-and-residential-manager/internal/egress"
 	"net/http"
 	"sort"
@@ -170,7 +171,21 @@ func (m egressModule) countries(w http.ResponseWriter, r *http.Request) {
 
 }
 
+type countryTotals struct {
+	eligible, known, published int
+}
+
 func countryState(ctx context.Context, q databaseQuery) (map[string]any, error) {
+	var totals countryTotals
+	if err := q.QueryRowContext(ctx, "SELECT (SELECT count(*) FROM egress_network_eligible),(SELECT count(*) FROM egress_geo_eligible),(SELECT count(*) FROM egress_export_eligible)").Scan(&totals.eligible, &totals.known, &totals.published); err != nil {
+		return nil, err
+	}
+	return countryStateWithTotals(ctx, q, totals)
+}
+
+// The aggregate response has already counted each identity at these three
+// gates in its read transaction. Standalone policy reads obtain their own totals.
+func countryStateWithTotals(ctx context.Context, q databaseQuery, totals countryTotals) (map[string]any, error) {
 	var p countryPolicy
 	var raw string
 	if e := q.QueryRowContext(ctx, "SELECT revision,allowed FROM egress_country_policy WHERE id=1").Scan(&p.Revision, &raw); e != nil {
@@ -179,28 +194,40 @@ func countryState(ctx context.Context, q databaseQuery) (map[string]any, error) 
 	if e := json.Unmarshal([]byte(raw), &p.Countries); e != nil {
 		return nil, e
 	}
+	// The stored representation of no selected countries is an empty array.
+	// JSON null and unsupported codes must not turn damaged policy into a
+	// plausible publication count of zero.
+	if p.Countries == nil {
+		return nil, errors.New("missing residential country selection")
+	}
+	for _, c := range p.Countries {
+		if !egress.ValidCountry(c) {
+			return nil, errors.New("invalid stored residential country selection")
+		}
+	}
+	// Each (hash,country) pair is unique. Count a multi-country identity once,
+	// on its first country, while aggregating the same eligible observations.
 	counts := map[string]int{}
-	rows, e := q.QueryContext(ctx, "SELECT c.country,count(*) FROM egress_countries c JOIN egress_geo_eligible g ON g.hash=c.hash WHERE c.last_seen>? GROUP BY c.country", readStamp(ctx)-egress.CountryWindow)
+	var shared int
+	rows, e := q.QueryContext(ctx, `SELECT country,count(*),sum(countries>1 AND country=first_country)
+ FROM (SELECT c.country, count(*) OVER each_hash AS countries, min(c.country) OVER each_hash AS first_country
+ FROM egress_geo_eligible g CROSS JOIN egress_countries c ON c.hash=g.hash
+ WHERE c.last_seen>? WINDOW each_hash AS (PARTITION BY g.hash)) GROUP BY country`, readStamp(ctx)-egress.CountryWindow)
 	if e != nil {
 		return nil, e
 	}
+	defer rows.Close()
 	for rows.Next() {
 		var c string
-		var n int
-		if e = rows.Scan(&c, &n); e != nil {
-			rows.Close()
+		var n, multiple int
+		if e = rows.Scan(&c, &n, &multiple); e != nil {
 			return nil, e
 		}
 		counts[c] = n
+		shared += multiple
 	}
-	e = rows.Err()
-	rows.Close()
-	if e != nil {
+	if e = rows.Err(); e != nil {
 		return nil, e
 	}
-	var known, shared, published, access int
-	if e = q.QueryRowContext(ctx, `SELECT (SELECT count(*) FROM egress_geo_eligible),(SELECT count(*) FROM egress_export_eligible),(SELECT count(*) FROM egress_network_eligible),(SELECT count(*) FROM (SELECT c.hash FROM egress_countries c JOIN egress_geo_eligible g ON g.hash=c.hash WHERE c.last_seen>? GROUP BY c.hash HAVING count(*)>1))`, readStamp(ctx)-egress.CountryWindow).Scan(&known, &published, &access, &shared); e != nil {
-		return nil, e
-	}
-	return map[string]any{"policy": p, "match_mode": "any", "codes": egress.CountryCodes(), "counts": counts, "known": known, "shared": shared, "published": published, "unknown": access - known, "window_ms": egress.CountryWindow}, nil
+	return map[string]any{"policy": p, "match_mode": "any", "codes": egress.CountryCodes(), "counts": counts, "known": totals.known, "shared": shared, "published": totals.published, "unknown": totals.eligible - totals.known, "window_ms": egress.CountryWindow}, nil
 }

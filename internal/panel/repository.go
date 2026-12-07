@@ -221,6 +221,21 @@ func (s *Store) Settings(ctx context.Context) (collect.Settings, error) {
 	e := s.read(ctx).QueryRowContext(ctx, "SELECT retention_seconds,concurrency,timeout_seconds FROM settings WHERE id=1").Scan(&v.RetentionSeconds, &v.Concurrency, &v.TimeoutSeconds)
 	return v, e
 }
+
+// DispatchSettings leaves the writer and the process-wide memory budget free
+// when no source is due. Concurrent wakeups and lease changes are still checked
+// by Claim and by the collection loop on each wake or tick.
+func (s *Store) DispatchSettings(ctx context.Context, now time.Time, limit int) (collect.Settings, int, error) {
+	var settings collect.Settings
+	var due int
+	err := s.read(ctx).QueryRowContext(ctx, `SELECT retention_seconds,concurrency,timeout_seconds,
+		(SELECT count(*) FROM (SELECT 1 FROM sources WHERE enabled=1
+		   AND next_run<=? AND (lease_token='' OR lease_until<=?) LIMIT ?))
+		FROM settings WHERE id=1`, now.UnixNano(), now.UnixMilli(), limit).
+		Scan(&settings.RetentionSeconds, &settings.Concurrency, &settings.TimeoutSeconds, &due)
+	return settings, due, err
+}
+
 func (s *Store) SaveSettings(ctx context.Context, v collect.Settings) error {
 	if v.RetentionSeconds <= 0 || v.Concurrency < 1 || v.TimeoutSeconds < 1 || v.RetentionSeconds > int64((1<<63-1)/int64(time.Second)) || v.TimeoutSeconds > int64((1<<63-1)/int64(time.Second))-210 {
 		return ErrInvalid
@@ -253,6 +268,9 @@ func (s *Store) SaveSettings(ctx context.Context, v collect.Settings) error {
 		return e
 	}
 	if _, e = tx.ExecContext(ctx, "UPDATE responses SET expires=min(expires,created+?)", v.RetentionSeconds*1000); e != nil {
+		return e
+	}
+	if e = expireNetworkIntake(ctx, tx, now.UnixMilli()); e != nil {
 		return e
 	}
 	return tx.Commit()
@@ -365,6 +383,20 @@ func (s *Store) Complete(ctx context.Context, job collect.Job, result collect.Re
 	}
 	stamp := now.UnixMilli()
 	expiry := stamp + retention*1000
+	// An unchanged source cannot alter Conversion ownership unless expiry
+	// housekeeping removes an owner. Record this before housekeeping; the
+	// source receipt and worker lease updates below are not ownership changes.
+	// Snapshot the source's raw/identity aliases before a successful
+	// replacement. If any unrelated expiry changes occur, the full sync wins.
+	if result.State == "updated" {
+		if e = conversionAffected(ctx, tx, job.ID); e != nil {
+			return e
+		}
+	}
+	var beforeExpiryChanges int64
+	if e = tx.QueryRowContext(ctx, "SELECT total_changes()").Scan(&beforeExpiryChanges); e != nil {
+		return e
+	}
 	if e = queueExpiredSources(ctx, tx, now); e != nil {
 		return e
 	}
@@ -372,6 +404,10 @@ func (s *Store) Complete(ctx context.Context, job collect.Job, result collect.Re
 		return e
 	}
 	if _, e = tx.ExecContext(ctx, "DELETE FROM responses WHERE expires<=?", stamp); e != nil {
+		return e
+	}
+	var afterExpiryChanges int64
+	if e = tx.QueryRowContext(ctx, "SELECT total_changes()").Scan(&afterExpiryChanges); e != nil {
 		return e
 	}
 	if result.DiscardResponse {
@@ -442,6 +478,9 @@ func (s *Store) Complete(ctx context.Context, job collect.Job, result collect.Re
 	}
 	if result.State == "updated" && (len(result.Items) > 0 || stagedCount > 0) {
 		generation++
+		if e = rememberNetworkWithdrawal(ctx, tx, result, job.ID, job.Token, stamp); e != nil {
+			return e
+		}
 		if e = rememberReplacedEgress(ctx, tx, result, job.ID, job.Token, stamp); e != nil {
 			return e
 		}
@@ -458,7 +497,7 @@ func (s *Store) Complete(ctx context.Context, job collect.Job, result collect.Re
 				globallySuppressed = true
 				continue
 			}
-			if e = saveRepair(ctx, tx, item); e != nil {
+			if e = saveRepairs(ctx, tx, []collect.Item{item}); e != nil {
 				return e
 			}
 			res, err := tx.ExecContext(ctx, "INSERT INTO artifacts(id,hash,kind,size,created,expires,quality) SELECT ?,?,?,?,?,?,? WHERE NOT EXISTS(SELECT 1 FROM config_controls WHERE id=? AND action='deleted' AND expires>?) ON CONFLICT(id) DO NOTHING", item.Identity, item.Hash, item.Kind, item.Size, stamp, expiry, item.Quality, item.Identity, stamp)
@@ -467,7 +506,7 @@ func (s *Store) Complete(ctx context.Context, job collect.Job, result collect.Re
 			}
 			inserted, _ := res.RowsAffected()
 			newCount += int(inserted)
-			if _, e = tx.ExecContext(ctx, "UPDATE artifacts SET quality=? WHERE id=?", item.Quality, item.Identity); e != nil {
+			if _, e = tx.ExecContext(ctx, "UPDATE artifacts SET quality=? WHERE id=? AND quality IS NOT ?", item.Quality, item.Identity, item.Quality); e != nil {
 				return e
 			}
 			if inserted == 0 {
@@ -496,8 +535,6 @@ func (s *Store) Complete(ctx context.Context, job collect.Job, result collect.Re
 			result.ErrorCode = "cache_missing"
 			result.ETag = ""
 			result.Modified = ""
-		} else if e = rememberUnchangedSide(ctx, tx, job.ID); e != nil {
-			return e
 		} else if e = refreshUnchangedEgress(ctx, tx, job.ID, stamp); e != nil {
 			return e
 		}
@@ -602,10 +639,31 @@ func (s *Store) Complete(ctx context.Context, job collect.Job, result collect.Re
 	if e != nil {
 		return e
 	}
-	if e = syncConversions(ctx, tx); e != nil {
-		return e
+	// Failed, empty, invalid and unchanged responses retain the previous
+	// memberships. A rejected updated response may, however, pin first
+	// ownership through rememberHeldSource, so it must still reconcile.
+	// Expiry housekeeping remains authoritative even on a failed fetch.
+	noMembershipChange := result.State == "unchanged" || result.State == "empty" || result.State == "invalid" ||
+		(result.State == "error" && result.ErrorCode != "source_count_drop_pending")
+	if !noMembershipChange || afterExpiryChanges != beforeExpiryChanges {
+		incremental := false
+		if result.State == "updated" && afterExpiryChanges == beforeExpiryChanges {
+			incremental, e = syncConversionAffected(ctx, tx, job.ID)
+			if e != nil {
+				return e
+			}
+		}
+		if !incremental {
+			if e = syncConversions(ctx, tx); e != nil {
+				return e
+			}
+		}
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	s.notifyNetworkEntryReceipt(result.State, result.ErrorCode, newCount)
+	return nil
 }
 func (s *Store) Expire(ctx context.Context, now time.Time) error {
 	release, err := s.operations.acquire(ctx, false)
@@ -619,16 +677,18 @@ func (s *Store) Expire(ctx context.Context, now time.Time) error {
 		return e
 	}
 	defer tx.Rollback()
-	if e = settleSideLeases(ctx, tx, now.UnixMilli()); e != nil {
+	if e = expireNetworkIntake(ctx, tx, now.UnixMilli()); e != nil {
 		return e
 	}
-	if _, e = tx.ExecContext(ctx, "UPDATE side_jobs SET state='expired',code='retention_elapsed_before_assessment',token='',lease_until=0 WHERE state='pending' AND expires<=?", now.UnixMilli()); e != nil {
+	// The ordinary ownership view depends on expiry mutations, not on a
+	// five-second timer. Avoid rebuilding thousands of jobs when the expiry
+	// transaction changed no rows. total_changes includes trigger cascades.
+	var beforeChanges int64
+	if e = tx.QueryRowContext(ctx, "SELECT total_changes()").Scan(&beforeChanges); e != nil {
 		return e
 	}
-	if _, e = tx.ExecContext(ctx, "DELETE FROM side_sources WHERE expires<=?", now.UnixMilli()); e != nil {
-		return e
-	}
-	if e = s.expireEgress(ctx, tx, now.UnixMilli()); e != nil {
+	retiredEvents, e := s.expireEgress(ctx, tx, now.UnixMilli())
+	if e != nil {
 		return e
 	}
 	if e = queueExpiredSources(ctx, tx, now); e != nil {
@@ -637,10 +697,14 @@ func (s *Store) Expire(ctx context.Context, now time.Time) error {
 	if _, e = tx.ExecContext(ctx, "DELETE FROM config_controls WHERE expires<=?", now.UnixMilli()); e != nil {
 		return e
 	}
-	if _, e = tx.ExecContext(ctx, "DELETE FROM staged WHERE NOT EXISTS(SELECT 1 FROM sources s WHERE s.id=staged.source_id AND s.lease_token=staged.token AND s.lease_until>?)", now.UnixMilli()); e != nil {
+	if _, e = tx.ExecContext(ctx, "DELETE FROM artifacts WHERE expires<=? OR NOT EXISTS(SELECT 1 FROM memberships m WHERE m.artifact_id=artifacts.id)", now.UnixMilli()); e != nil {
 		return e
 	}
-	if _, e = tx.ExecContext(ctx, "DELETE FROM artifacts WHERE expires<=? OR NOT EXISTS(SELECT 1 FROM memberships m WHERE m.artifact_id=artifacts.id)", now.UnixMilli()); e != nil {
+	var afterChanges int64
+	if e = tx.QueryRowContext(ctx, "SELECT total_changes()").Scan(&afterChanges); e != nil {
+		return e
+	}
+	if _, e = tx.ExecContext(ctx, "DELETE FROM staged WHERE NOT EXISTS(SELECT 1 FROM sources s WHERE s.id=staged.source_id AND s.lease_token=staged.token AND s.lease_until>?)", now.UnixMilli()); e != nil {
 		return e
 	}
 	if _, e = tx.ExecContext(ctx, "DELETE FROM responses WHERE expires<=?", now.UnixMilli()); e != nil {
@@ -649,16 +713,30 @@ func (s *Store) Expire(ctx context.Context, now time.Time) error {
 	if _, e = tx.ExecContext(ctx, "DELETE FROM repairs WHERE NOT ("+repairReferences+")"); e != nil {
 		return e
 	}
-	if e = syncConversions(ctx, tx); e != nil {
-		return e
+	// Removing audit history alone cannot change ordinary conversion ownership.
+	// RowsAffected counts direct event deletions only; trigger writes remain in the delta.
+	if afterChanges-beforeChanges != retiredEvents {
+		if e = syncConversions(ctx, tx); e != nil {
+			return e
+		}
 	}
-
 	return tx.Commit()
 }
 func (s *Store) Referenced(ctx context.Context, hash string) (bool, error) {
-	var used bool
-	e := s.db.QueryRowContext(ctx, "SELECT EXISTS("+sideReferenced+" UNION ALL SELECT 1 FROM egress_jobs WHERE hash=? AND state!='DELETED' UNION ALL SELECT 1 FROM egress_jobs WHERE candidate_hash=? AND state!='DELETED' UNION ALL SELECT 1 FROM memberships WHERE raw_hash=? UNION ALL SELECT 1 FROM responses WHERE hash=? UNION ALL SELECT 1 FROM staged WHERE hash=? UNION ALL SELECT 1 FROM repairs WHERE candidate_hash=? AND ("+repairReferences+") UNION ALL SELECT 1 FROM conversion_results WHERE candidate_hash=? UNION ALL SELECT 1 FROM template_preparations WHERE candidate_hash=? UNION ALL SELECT 1 FROM conversion_receipts WHERE candidate_hash=? AND valid_until>CAST(unixepoch('subsec')*1000 AS INTEGER))", hash, hash, hash, hash, hash, hash, hash, hash, hash, hash, hash).Scan(&used)
-	return used, e
+	check := func(db *sql.DB) (bool, error) {
+		var used bool
+		err := db.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM egress_jobs WHERE hash=? AND state!='DELETED' UNION ALL SELECT 1 FROM egress_jobs WHERE candidate_hash=? AND state!='DELETED' UNION ALL SELECT 1 FROM memberships WHERE raw_hash=? UNION ALL SELECT 1 FROM responses WHERE hash=? UNION ALL SELECT 1 FROM staged WHERE hash=? UNION ALL SELECT 1 FROM repairs WHERE candidate_hash=? AND ("+repairReferences+") UNION ALL SELECT 1 FROM conversion_results WHERE candidate_hash=? UNION ALL SELECT 1 FROM template_preparations WHERE candidate_hash=? UNION ALL SELECT 1 FROM conversion_receipts WHERE candidate_hash=? AND valid_until>CAST(unixepoch('subsec')*1000 AS INTEGER)"+networkIntakePins+")", hash, hash, hash, hash, hash, hash, hash, hash, hash, hash).Scan(&used)
+		return used, err
+	}
+	// A positive committed reference is sufficient to retain a blob. A WAL
+	// reader cannot see an in-flight publisher, so only the serialized writer
+	// may authorize a negative result while Sweep still holds the pin lock.
+	if reader := s.workerReader(); reader != s.db {
+		if used, err := check(reader); err != nil || used {
+			return used, err
+		}
+	}
+	return check(s.db)
 }
 
 type Artifact struct {
@@ -744,15 +822,50 @@ type Stats struct {
 	DisabledConfigs int   `json:"disabled_configs"`
 }
 
+type headerStats struct {
+	Sources  int `json:"sources"`
+	Fetching int `json:"fetching"`
+	Configs  int `json:"configs"`
+}
+
+// The common page header needs one count per owned, unexpired identity.
+// Ownership is enough here even when several sources supply different bytes.
+func (s *Store) headerStats(ctx context.Context) (headerStats, error) {
+	var v headerStats
+	err := s.read(ctx).QueryRowContext(ctx, `SELECT count(*),count(*) FILTER (WHERE state='fetching'),
+		(SELECT count(*) FROM artifacts a WHERE a.expires>? AND EXISTS (
+			SELECT 1 FROM memberships m WHERE m.artifact_id=a.id
+		)) FROM sources`, readStamp(ctx)).Scan(&v.Sources, &v.Fetching, &v.Configs)
+	return v, err
+}
+
 func (s *Store) Stats(ctx context.Context) (Stats, error) {
 	var v Stats
-	e := s.read(ctx).QueryRowContext(ctx, "SELECT count(*),coalesce(sum(enabled),0),coalesce(sum(state='fetching'),0),coalesce(sum(state IN ('error','invalid')),0),coalesce(sum(enabled=1 AND EXISTS(SELECT 1 FROM memberships m JOIN artifacts a ON a.id=m.artifact_id WHERE m.source_id=sources.id AND a.expires>CAST(unixepoch('subsec')*1000 AS INTEGER))),0),coalesce(sum(enabled=1 AND NOT EXISTS(SELECT 1 FROM memberships m JOIN artifacts a ON a.id=m.artifact_id WHERE m.source_id=sources.id AND a.expires>CAST(unixepoch('subsec')*1000 AS INTEGER))),0),coalesce(sum(content_state IN ('invalid','partial','unrecognized','error_response')),0) FROM sources").Scan(&v.Sources, &v.Enabled, &v.Fetching, &v.Errors, &v.GivingConfigs, &v.EmptySources, &v.InvalidSources)
+	now := readStamp(ctx)
+	q := s.read(ctx)
+	var enabledSources int
+	e := q.QueryRowContext(ctx, `SELECT count(*),coalesce(sum(enabled),0),
+		count(*) FILTER (WHERE state='fetching'),
+		count(*) FILTER (WHERE state IN ('error','invalid')),
+		count(*) FILTER (WHERE enabled=1 AND EXISTS (
+			SELECT 1 FROM memberships m JOIN artifacts a ON a.id=m.artifact_id
+			WHERE m.source_id=sources.id AND a.expires>?
+		)),count(*) FILTER (WHERE enabled=1),
+		count(*) FILTER (WHERE content_state IN ('invalid','partial','unrecognized','error_response'))
+		FROM sources`, now).Scan(&v.Sources, &v.Enabled, &v.Fetching, &v.Errors, &v.GivingConfigs, &enabledSources, &v.InvalidSources)
 	if e != nil {
 		return v, e
 	}
-	e = s.read(ctx).QueryRowContext(ctx, "SELECT count(*),coalesce(sum(m.size),0)"+representativeJoin+"WHERE a.expires>?", readStamp(ctx)).Scan(&v.Configs, &v.Bytes)
+	v.EmptySources = enabledSources - v.GivingConfigs
+
+	// SQLite takes the bare size from the row that supplied the single MIN.
+	// The (source_id, artifact_id) key makes that representative unique.
+	e = q.QueryRowContext(ctx, `SELECT count(*),coalesce(sum(size),0) FROM (
+		SELECT m.size,min(m.source_id) FROM memberships m JOIN artifacts a ON a.id=m.artifact_id
+		WHERE a.expires>? GROUP BY m.artifact_id
+	)`, now).Scan(&v.Configs, &v.Bytes)
 	if e == nil {
-		e = s.read(ctx).QueryRowContext(ctx, "SELECT count(*) FROM config_controls c JOIN artifacts a ON a.id=c.id WHERE c.action='disabled' AND c.expires>? AND a.expires>?", readStamp(ctx), readStamp(ctx)).Scan(&v.DisabledConfigs)
+		e = q.QueryRowContext(ctx, "SELECT count(*) FROM config_controls c JOIN artifacts a ON a.id=c.id WHERE c.action='disabled' AND c.expires>? AND a.expires>?", now, now).Scan(&v.DisabledConfigs)
 	}
 	return v, e
 }
@@ -788,22 +901,31 @@ func (s *Store) StageBatch(ctx context.Context, job collect.Job, items []collect
 	if !valid {
 		return 0, ErrConflict
 	}
-	added := 0
+	if len(items) == 0 {
+		return 0, tx.Commit()
+	}
+	// Keep input order: the first representation of an identity wins and each
+	// distinct raw representation still receives its individual repair report.
+	args := make([]any, 0, 7*len(items))
 	for _, item := range items {
-		result, e := tx.ExecContext(ctx, "INSERT INTO staged(source_id,token,identity,hash,kind,size,quality) VALUES (?,?,?,?,?,?,?) ON CONFLICT(token,identity) DO NOTHING", job.ID, job.Token, item.Identity, item.Hash, item.Kind, item.Size, item.Quality)
-		if e != nil {
-			return 0, e
-		}
-		n, _ := result.RowsAffected()
-		added += int(n)
-		if e = saveRepair(ctx, tx, item); e != nil {
-			return 0, e
-		}
+		args = append(args, job.ID, job.Token, item.Identity, item.Hash, item.Kind, item.Size, item.Quality)
+	}
+	values := strings.TrimSuffix(strings.Repeat("(?,?,?,?,?,?,?),", len(items)), ",")
+	result, e := tx.ExecContext(ctx, `INSERT INTO staged(source_id,token,identity,hash,kind,size,quality) VALUES `+values+` ON CONFLICT(token,identity) DO NOTHING`, args...)
+	if e != nil {
+		return 0, e
+	}
+	added, e := result.RowsAffected()
+	if e != nil {
+		return 0, e
+	}
+	if e = saveRepairs(ctx, tx, items); e != nil {
+		return 0, e
 	}
 	if e = tx.Commit(); e != nil {
 		return 0, e
 	}
-	return added, nil
+	return int(added), nil
 }
 
 func (s *Store) WalkOutputs(ctx context.Context, visit func(Artifact) error) error {

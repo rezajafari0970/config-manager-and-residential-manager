@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Trusted one-job adapter. Payload only on stdin; receipts never contain secrets."""
-import hashlib, fcntl, argparse, threading, time, signal, base64, contextlib, importlib.util, json, os, pathlib, re, shutil, stat, subprocess, sys, tempfile, uuid
+import hashlib, fcntl, argparse, threading, time, signal, select, base64, contextlib, importlib.util, json, os, pathlib, re, shutil, stat, subprocess, sys, tempfile, uuid
 
 HERE=pathlib.Path(__file__).resolve().parent
 spec=importlib.util.spec_from_file_location('probe_sandbox',HERE/'live-probe.py')
@@ -13,62 +13,63 @@ CORE_SHA='e87bce586acdb9136aa5b1f1d9c8db9f1ea1d145b6d86368c7f6f662f9f6a66d'
 CLIENT_CORE_SHA='cc4b84d3069569f297a61f04b914f2bb37e9d202fd7b84cb50def1fc30fd40e1'
 CLIENT_CORE='/opt/config-repair/core-26.10.31/xray'
 PREFIX='crw'
-OWN=re.compile(r'^'+PREFIX+r'[0-9a-f]{6}20(?:0[0-8])$')
+MAX_SLOT=20
+SLOT_SUFFIX=r'20(?:0[0-9a-f]|1[0-4])'
+OWN=re.compile(r'^'+PREFIX+r'[0-9a-f]{6}'+SLOT_SUFFIX+r'$')
 
-def pinned_core(path, expected, cache_dir=pathlib.Path('/run/config-repair-side-core')):
-    """Share successful checks of the same installed inode across Side workers."""
+def pinned_core(path, expected, cache_dir=None):
     with open(path, 'rb') as stream:
         before = os.fstat(stream.fileno())
-        if PREFIX != 'csi' or not stat.S_ISREG(before.st_mode) or before.st_uid != 0 or before.st_mode & 0o022:
-            return hashlib.file_digest(stream, 'sha256').hexdigest() == expected
-        stamp = f'{before.st_dev}:{before.st_ino}:{before.st_size}:{before.st_ctime_ns}:{before.st_mtime_ns}'
-        # Root owns /run. Only use receipts inside our private, non-symlink directory.
-        trusted = False
-        try:
-            cache_dir.mkdir(mode=0o700, exist_ok=True)
-            folder = cache_dir.lstat()
-            trusted = stat.S_ISDIR(folder.st_mode) and folder.st_uid == 0 and not folder.st_mode & 0o077
-            receipt = cache_dir / expected
-            if trusted and receipt.read_text() == stamp:
-                return True
-        except OSError:
-            pass
+        if not stat.S_ISREG(before.st_mode) or before.st_uid != 0 or before.st_mode & 0o022:
+            return False
         if hashlib.file_digest(stream, 'sha256').hexdigest() != expected:
             return False
         after = os.fstat(stream.fileno())
-        if (after.st_size, after.st_ctime_ns, after.st_mtime_ns) != (before.st_size, before.st_ctime_ns, before.st_mtime_ns):
-            return False
-        if trusted:
+        return (after.st_dev, after.st_ino, after.st_size, after.st_ctime_ns) == (
+            before.st_dev, before.st_ino, before.st_size, before.st_ctime_ns)
+
+def wait_client_build(process, timeout):
+    # A pidfd becomes readable on exit. Timed Popen.wait on Linux can sleep
+    # another 50ms per short build after the core has already finished.
+    if hasattr(os, 'pidfd_open'):
+        try:
+            fd = os.pidfd_open(process.pid)
+        except OSError:
+            pass  # Older kernels or a restricted supervisor.
+        else:
             try:
-                with tempfile.NamedTemporaryFile(mode='w', dir=cache_dir, delete=False) as tmp:
-                    tmp.write(stamp)
-                os.replace(tmp.name, receipt)
-            except OSError:
-                pass
-        return True
+                deadline = time.monotonic() + timeout
+                poller = select.poll()
+                poller.register(fd, select.POLLIN)
+                if not poller.poll(timeout * 1000):
+                    raise subprocess.TimeoutExpired(process.args, timeout)
+                return process.wait(timeout=max(0, deadline - time.monotonic()))
+            finally:
+                os.close(fd)
+    return process.wait(timeout=timeout)
 
 def validate_client(box, data, core):
-    """Build the exact exported bytes in the existing sandbox, before networking.
+    """Start a syntax-only batch in a compartment with closed egress."""
+    box.stop()
+    box.policy({})
+    return check_client_build(box, data, core)
 
-    Return a bounded diagnostic, never raw logs/endpoints. A successful build
-    proves syntax/core compatibility only. Never rewrite security or credentials.
-    """
+def check_client_build(box, data, core):
+    """Build exact bytes under the installed closed policy; destroy each process."""
     previous = box.core
     result = {'core':'blocked','connection':'not_run','code':'client_core_infrastructure_error',
               'runtime_sha256':'','endpoints_passed':0}
     try:
-        box.stop()
         box.core = pathlib.Path(core).resolve()
-        box.policy({})
         process = box.launch(data, True)
         try:
-            process.wait(timeout=15)
+            wait_client_build(process, 15)
         except subprocess.TimeoutExpired:
             result['code'] = 'client_core_validation_timeout'
             return result
-        log = box.logs()
         if process.returncode == 0:
             return None
+        log = box.logs()
         if process.returncode < 0 or not log.startswith(b'Xray '):
             return result
         code = lab.classify(log, 'client_core_incompatible')
@@ -104,72 +105,43 @@ def run_target(box,candidate,timeout,core,session_check=None):
     finally:
         box.stop();box.core=previous
 
-def side_xray_candidate(box, candidate, data, timeout, args, session_check):
-    # A subscriber's core must run these exact bytes. Only an otherwise
-    # qualifying session also needs the offline checks for every import form.
-    evidence = {'bundled_core': 'not_run', 'target_core': 'not_run',
-                'app_import_contract': 'not_run', 'android': 'not_run'}
-    failure = validate_client(box, data, args.client_core)
-    if failure is not None:
-        evidence['bundled_core'] = failure['core']
-        failure['evidence'] = evidence
-        return failure
-    evidence['bundled_core'] = 'passed'
-    result = run_target(box, candidate, timeout, args.client_core, session_check)
-    result.setdefault('evidence', {}).update(evidence)
-    if result['code'] != 'passed':
-        return result
-    receipt = result['evidence']
-    seen = {candidate['sha256']}
-    try:
-        for variant in app.variants(data):
-            variant_hash = lab.digest(variant)
-            if variant_hash in seen:
-                continue
-            seen.add(variant_hash)
-            failure = validate_client(box, variant, args.client_core)
-            if failure is not None:
-                receipt['app_import_contract'] = failure['core']
-                if failure['core'] == 'failed':
-                    failure['code'] = 'app_transform_core_rejected'
-                return dict(result, code=failure['code'], core=failure['core'])
-    except (ValueError, TypeError, KeyError):
-        receipt['app_import_contract'] = 'failed'
-        return dict(result, code='custom_import_shape_invalid', core='failed')
-    receipt['app_import_contract'] = 'passed'
-    failure = validate_client(box, data, args.core)
-    if failure is not None:
-        receipt['target_core'] = failure['core']
-        return dict(result, code=failure['code'], core=failure['core'])
-    receipt['target_core'] = 'passed'
-    return result
-
 def attempt_score(result,candidate):
     eligible=result['core']=='passed' and (not candidate.get('requires_connection') or result['connection']=='passed')
     payload=result['connection']=='passed' and result.get('code')=='https_payload_verified'
     return (eligible,payload,{'not_run':0,'failed':1,'partial':2,'passed':3}[result['connection']],result['core']=='passed')
 
-SIDE_GROUP = pathlib.Path('/sys/fs/cgroup/csi-sandboxes')
-
 def cleanup(slot=None,runid=None):
     names=set()
-    folders=['/run/netns','/sys/fs/cgroup','/dev/shm']
-    if PREFIX == 'csi':
-        folders.append(SIDE_GROUP)
-    for folder in folders:
-        for p in pathlib.Path(folder).glob(PREFIX+'*'):
-            name=p.name.split('-')[0]
-            if OWN.fullmatch(name) and (slot is None or name.endswith(format(8192+slot,'x'))) and (runid is None or name.startswith(PREFIX+runid)):names.add(name)
+    inventory_complete = True
+    scope = PREFIX + runid + format(8192 + slot, 'x') if slot is not None and runid is not None else None
+    if scope:
+        for suffix in ('h', 'p'):
+            try:
+                os.lstat('/sys/class/net/' + scope + suffix)
+            except FileNotFoundError:
+                continue
+            names.add(scope)
+    for folder in ('/run/netns', '/sys/fs/cgroup', '/dev/shm'):
+        try:
+            with os.scandir(folder) as entries:
+                for entry in entries:
+                    name = entry.name.split('-', 1)[0]
+                    if OWN.fullmatch(name) and (slot is None or name.endswith(format(8192 + slot, 'x'))) and (runid is None or name.startswith(PREFIX + runid)):
+                        names.add(name)
+        except FileNotFoundError:
+            if folder != '/run/netns':
+                inventory_complete = False
     # Covers crashes between NAT-table creation and namespace registration.
     r=subprocess.run([lab.NFT,'-j','list','tables'],capture_output=True)
-    if r.returncode==0:
-        for item in json.loads(r.stdout).get('nftables',[]):
+    tables = json.loads(r.stdout).get('nftables') if r.returncode == 0 else None
+    if isinstance(tables, list):
+        for item in tables:
             t=item.get('table',{});name=t.get('name','')
             if t.get('family') in ('ip','inet') and OWN.fullmatch(name) and (slot is None or name.endswith(format(8192+slot,'x'))) and (runid is None or name.startswith(PREFIX+runid)):names.add(name)
+        if scope and inventory_complete and not names:
+            return scope
     for name in names:
         groups = [pathlib.Path('/sys/fs/cgroup')/name]
-        if PREFIX == 'csi':
-            groups.append(SIDE_GROUP/name)
         for cg in groups:
             with contextlib.suppress(OSError):(cg/'cgroup.kill').write_text('1')
         for args in [[lab.NFT,'delete','table','inet',name],[lab.NFT,'delete','table','ip',name],[lab.IP,'link','del',name+'h'],[lab.IP,'netns','del',name]]:subprocess.run(args,capture_output=True,timeout=5)
@@ -190,53 +162,6 @@ class NativeBox(lab.Sandbox):
     def inspect(self,config):
         return lab.native_endpoints(config)
 
-class SideSandbox(lab.Sandbox):
-    # Each identity gets its own freshly created namespace and leaf cgroup.
-    # Aggregate anonymous memory/CPU have their own host-level guard as well.
-    def __init__(self, core, runid, index, prefix='csi'):
-        super().__init__(core, runid, index, prefix)
-        with open('/run/config-repair-side-cgroup.lock', 'a') as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
-            SIDE_GROUP.mkdir(exist_ok=True)
-            meminfo = pathlib.Path('/proc/meminfo').read_text()
-            total = int(re.search(r'^MemTotal:\s+(\d+) kB$', meminfo, re.M)[1]) * 1024
-            limit = str(max(256 << 20, min(4 << 30, total // 4)))
-            for name, desired in [('memory.max', limit), ('pids.max', '4096'), ('cpu.weight', '75')]:
-                path = SIDE_GROUP / name
-                if path.read_text().strip() != desired:
-                    path.write_text(desired)
-            if not {'cpu','pids','memory'} <= set((SIDE_GROUP/'cgroup.subtree_control').read_text().split()):
-                (SIDE_GROUP/'cgroup.subtree_control').write_text('+memory +pids +cpu')
-        self.cg = SIDE_GROUP / self.name
-        self.policy_key = None
-        self.policy_relay = False
-
-    def network_command(self):
-        return ['/usr/bin/nsenter', '--net=/run/netns/' + self.name, '--']
-
-    def launch_command(self):
-        return ['/usr/bin/python3', str(HERE/'egress-launch.py'), str(self.cg)]
-
-    def policy(self, resolved):
-        # A syntax check often repeats the already-installed deny-all rules.
-        # Never reuse a relay mapping after the process supporting it died.
-        key = json.dumps(resolved, sort_keys=True, separators=(',', ':'))
-        if key == self.policy_key and (not self.policy_relay or self.relay and self.relay.poll() is None):
-            return
-        self.policy_key = None
-        super().policy(resolved)
-        self.policy_key = key
-        self.policy_relay = self.relay is not None
-
-    def oom_kills(self):
-        # A cgroup memory kill is local infrastructure failure. It cannot
-        # supply a negative service observation for a candidate.
-        events = dict(line.split() for line in (self.cg/'memory.events').read_text().splitlines())
-        return int(events['oom_kill'])
-
-class SideNativeBox(NativeBox, SideSandbox):
-    pass
-
 def measure_candidate(box,candidate,timeout,args,native,session_check):
     client_failure={'code':'not_run'}
     try:
@@ -244,16 +169,16 @@ def measure_candidate(box,candidate,timeout,args,native,session_check):
         if len(data)>2*1024*1024 or lab.digest(data)!=candidate['sha256']:raise ValueError('invalid candidate')
         if native:
             r=lab.test_candidate(box,candidate,timeout,session_check=session_check)
-        elif session_check is not None:
-            return side_xray_candidate(box, candidate, data, timeout, args, session_check)
         else:
             client_failure=validate_client(box,data,args.client_core)
             if client_failure is None:
+                # No endpoint policy is opened until run_target. Every build uses
+                # the same closed namespace and a freshly sandboxed process.
                 seen_variants={lab.digest(data)}
                 for variant in app.variants(data):
                     if lab.digest(variant) in seen_variants:continue
                     seen_variants.add(lab.digest(variant))
-                    client_failure=validate_client(box,variant,args.client_core)
+                    client_failure=check_client_build(box,variant,args.client_core)
                     if client_failure is not None:
                         client_failure["code"]="app_transform_core_rejected"
                         break
@@ -262,7 +187,7 @@ def measure_candidate(box,candidate,timeout,args,native,session_check):
             else:
                 # Both official cores must build the exact output. Real traffic
                 # runs on the core actually bundled with the target Android app.
-                latest_failure=validate_client(box,data,args.core)
+                latest_failure=check_client_build(box,data,args.core)
                 if latest_failure is not None:
                     r=latest_failure
                 else:
@@ -284,11 +209,12 @@ def measure_candidate(box,candidate,timeout,args,native,session_check):
 
 def main(session_check=None,verify_raw=None,inspect_session=None,first_profile=None):
     global OWN
-    if PREFIX not in ('crw','ctw','crr','crt','csi') or (PREFIX=='csi')!=(session_check is not None):raise SystemExit('invalid resource prefix')
-    max_slot = 31 if PREFIX == 'csi' else 8
-    suffix = r'20[01][0-9a-f]' if PREFIX == 'csi' else r'200[0-8]'
+    if PREFIX not in ('crw','ctw','crr','crt') or session_check is not None:raise SystemExit('invalid resource prefix')
+    max_slot = MAX_SLOT
+    suffix = SLOT_SUFFIX
     OWN = re.compile(r'^' + PREFIX + r'[0-9a-f]{6}' + suffix + r'$')
-    a=argparse.ArgumentParser();a.add_argument('--core');a.add_argument('--client-core',default=CLIENT_CORE);a.add_argument('--slot',type=int);a.add_argument('--cleanup',action='store_true');a.add_argument('--cleanup-slot',type=int);a.add_argument('--self-test',action='store_true');a.add_argument('--run-id');a.add_argument('--cleanup-run');args=a.parse_args()
+    a=argparse.ArgumentParser();a.add_argument('--core');a.add_argument('--client-core',default=CLIENT_CORE);a.add_argument('--slot',type=int);a.add_argument('--cleanup',action='store_true');a.add_argument('--cleanup-slot',type=int);a.add_argument('--self-test',action='store_true');a.add_argument('--supported-slots',action='store_true');a.add_argument('--run-id');a.add_argument('--cleanup-run');args=a.parse_args()
+    if args.supported_slots: print(MAX_SLOT);return
     if os.geteuid()!=0:raise SystemExit('root supervisor required')
     for value in [args.run_id,args.cleanup_run]:
         if value is not None and not re.fullmatch('[0-9a-f]{6}',value):raise SystemExit('invalid run id')
@@ -308,7 +234,7 @@ def main(session_check=None,verify_raw=None,inspect_session=None,first_profile=N
     if args.self_test:
         runid=uuid.uuid4().hex[:6]
         try:
-            with (SideSandbox if PREFIX=='csi' else lab.Sandbox)(args.core,runid,8192,prefix=PREFIX) as box:
+            with lab.Sandbox(args.core,runid,8192,prefix=PREFIX) as box:
                 for host in ['127.0.0.1','169.254.169.254',box.gateway,'1.1.1.1']:
                     r=box.net(['/usr/bin/python3','-c','import socket,sys;s=socket.socket();s.settimeout(.3);print(s.connect_ex((sys.argv[1],443)))',host],timeout=3)
                     if r.stdout.strip()==b'0':raise RuntimeError('egress_control_failed')
@@ -339,18 +265,12 @@ def main(session_check=None,verify_raw=None,inspect_session=None,first_profile=N
     if any(c.get('engine')=='sing-box' for c in plan['candidates']) and not native:raise SystemExit('mixed core plan')
     if native and not pinned_core(NATIVE_CORE,NATIVE_SHA):raise SystemExit('native core mismatch')
     box_type=NativeBox if native else lab.Sandbox
-    if PREFIX == 'csi':
-        box_type = SideNativeBox if native else SideSandbox
     try:
         with box_type(NATIVE_CORE if native else args.core,runid,8192+args.slot,prefix=PREFIX) as box:
             if inspect_session is not None:
                 box.inspect=lambda cfg: inspect_session(box,cfg,lab)
             def measure(c):
-                before = box.oom_kills() if PREFIX == 'csi' else 0
                 result = measure_candidate(box,c,timeout,args,native,session_check)
-                if PREFIX == 'csi' and box.oom_kills() > before:
-                    return dict(core='blocked', connection='not_run', code='probe_resource_or_signal_failure',
-                                runtime_sha256='', endpoints_passed=0, evidence={})
                 return result
             candidates = plan['candidates']
             if first_profile is not None:
@@ -367,16 +287,13 @@ def main(session_check=None,verify_raw=None,inspect_session=None,first_profile=N
                     evidence.update(engine='sing-box' if native else 'xray',candidate_sha256=candidate['sha256'])
                 r.update(sha256=candidate['sha256'],rule=candidate['rule']);rows.append(r)
                 score=attempt_score(r,candidate)
-                if session_check is not None:
-                    # A plausible candidate with an unavailable test service
-                    # cannot become a permanent rejection from a different one.
-                    transient=r['core']=='blocked' or r['code'] in ('side_driver_unavailable','side_provider_unavailable','endpoint_dns_failed')
-                    score=(r['code']=='passed',r.get('evidence',{}).get('raw_checks')=='failed',transient,r.get('endpoints_passed',0))
-
                 if best is None or score>best_score:best=r;best_score=score
                 if r['connection']=='passed' and r.get('code') in ('https_payload_verified','passed'):break
-                if session_check is not None and r.get('evidence',{}).get('raw_checks')=='failed':break
-        print(json.dumps(best|{'attempts':rows}))
-    finally:cleanup(args.slot,runid)
+                if False:break
+    finally:
+        cleaned_scope = cleanup(args.slot, runid)
+    challenge = request.get('cleanup_challenge')
+    receipt = f'{challenge}:{cleaned_scope}' if challenge and cleaned_scope else None
+    print(json.dumps(best | {'attempts': rows, 'cleanup_receipt': receipt}))
 
 if __name__=='__main__':main()

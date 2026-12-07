@@ -68,11 +68,20 @@ func TestDisableHysteriaReconcilesLegacySubscriptionsAndRetainedProfiles(t *test
 	exec("UPDATE conversion_results SET candidate_hash=? WHERE hash IN(SELECT raw_hash FROM memberships WHERE source_id=?)", template, good)
 	exec("INSERT INTO network_rotation_state(scope,cycle) VALUES('test-scope',1)")
 	exec("INSERT INTO network_rotation_queue VALUES('test-scope',1,?)", template)
+	before, err := egressMetricState(ctx, s.db)
+	if err != nil {
+		t.Fatal(err)
+	}
 	for i := 0; i < 2; i++ {
 		if err := s.reconcileDisabledProtocols(); err != nil {
 			t.Fatal(err)
 		}
 	}
+	after, err := egressMetricState(ctx, s.db)
+	if err != nil || before.Registered != after.Registered {
+		t.Fatalf("replacing a representative changed registrations: %d -> %d, err=%v", before.Registered, after.Registered, err)
+	}
+	count(0, "SELECT count(*) FROM metadata WHERE key='egress-representative-registration-floor'")
 	count(1, "SELECT count(*) FROM memberships WHERE source_id=?", source)
 	count(1, "SELECT stored_count FROM sources WHERE id=?", source)
 	count(1, "SELECT count(*) FROM conversion_results WHERE hash IN(SELECT raw_hash FROM memberships WHERE source_id=?)", source)
@@ -185,4 +194,31 @@ func TestRetireOlderDisabledQuarantineWithoutVaultBytes(t *testing.T) {
 	if retained, err := s.Referenced(ctx, h); err != nil || retained {
 		t.Fatalf("older quarantine retained: %t, %v", retained, err)
 	}
+}
+
+func TestProtocolInventorySelectionCoversRetainedAndDetachedInputs(t *testing.T) {
+	s := testStore(t)
+	inputs := []string{sourceURI(301), sourceURI(302), sourceURI(303), sourceURI(304), sourceURI(305), sourceURI(306)}
+	source, _ := newExportSource(t, s, "protocol-inventory", inputs...)
+	hash := func(i int) string { return repair.Digest([]byte(inputs[i])) }
+	exec := func(statement string, args ...any) {
+		t.Helper()
+		if _, err := s.db.Exec(statement, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// A completed current member, accepted and quarantined detached identities,
+	// and a withdrawn first arrival with a backlog receipt all need verification.
+	exec("UPDATE egress_jobs SET first_completed=1 WHERE hash IN(?,?,?)", hash(0), hash(1), hash(2))
+	exec("UPDATE egress_jobs SET ever_accepted=1 WHERE hash=?", hash(1))
+	exec("INSERT INTO egress_iran_guard(identity,state,first_seen) SELECT identity,'QUARANTINED',1 FROM egress_unique WHERE hash=?", hash(2))
+	exec("INSERT INTO egress_first_backlog(source_id,hash) VALUES(?,?)", source, hash(3))
+	exec("DELETE FROM memberships WHERE raw_hash IN(?,?,?)", hash(1), hash(2), hash(3))
+	// Candidates cannot bypass the actual inventory view.
+	exec("UPDATE egress_first_arrivals SET received_at=0 WHERE identity=(SELECT identity FROM egress_unique WHERE hash=?)", hash(4))
+	exec("UPDATE egress_jobs SET state='DELETED' WHERE hash=?", hash(5))
+	exec("UPDATE egress_jobs SET candidate_hash=hash||'-candidate'")
+	pendingCount(t, s.db, 4, "SELECT count(*) FROM egress_inventory")
+	pendingCount(t, s.db, 4, protocolInventoryCTE+" SELECT count(*) FROM live_inventory")
+	pendingCount(t, s.db, 0, protocolInventoryCTE+" SELECT count(*) FROM (SELECT hash,kind,candidate_hash FROM egress_inventory EXCEPT SELECT hash,kind,candidate_hash FROM live_inventory)")
 }

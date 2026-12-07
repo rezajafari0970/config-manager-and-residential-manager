@@ -35,9 +35,11 @@ func (r egressSnapshotReader) query(q string) string {
 	if !egressPresentationScope.MatchString(q) {
 		return r.eligibility + q
 	}
+	// Enumerate inventory from the sparse scope. Accounting looks up work by
+	// hash, so let SQLite seek the job before testing membership in that scope.
 	scoped := `egress_presentation_scope(hash) AS MATERIALIZED (` + egressInventoryCandidates + `),
  egress_presentation_inventory AS NOT MATERIALIZED (SELECT j.* FROM egress_presentation_scope c CROSS JOIN egress_frozen_inventory j ON j.hash=c.hash),
- egress_presentation_work AS NOT MATERIALIZED (SELECT j.* FROM egress_presentation_scope c CROSS JOIN egress_frozen_work j ON j.hash=c.hash),`
+ egress_presentation_work AS NOT MATERIALIZED (SELECT j.* FROM egress_frozen_work j WHERE j.hash IN(SELECT hash FROM egress_presentation_scope)),`
 	q = egressPresentationScope.ReplaceAllString(q, "egress_presentation_$1")
 	return "WITH " + r.queue + "," + scoped + strings.TrimPrefix(r.eligibility, "WITH ") + q
 }

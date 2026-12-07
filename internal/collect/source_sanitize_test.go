@@ -140,3 +140,23 @@ func TestArchivePreservesCleanEncodingAndMultilineMembers(t *testing.T) {
 		t.Fatal("sanitation leaked a pin", len(files), err)
 	}
 }
+
+func TestClashProfileKeyBoundaries(t *testing.T) {
+	for _, tc := range []struct {
+		source string
+		match  bool
+	}{
+		{"proxies:", true},
+		{"unrelated\n\t'PAYLOAD' : []", true},
+		{"inline:{ \"Proxieſ\" : []}", true},
+		{"x,proxy: 1, pAyLoAd:", true},
+		{"# proxies: not a key", false},
+		{"prefixpayload: ignored", false},
+		{"x:\tproxies: ignored", false},
+		{"vless://synthetic@192.0.2.1:443?path=/proxies:", false},
+	} {
+		if got := hasClashProfileList([]byte(tc.source)); got != tc.match {
+			t.Errorf("%q matched=%t", tc.source, got)
+		}
+	}
+}

@@ -7,6 +7,8 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+
+	"github.com/rezajafari0970/config-manager-and-residential-manager/internal/repair"
 )
 
 // The queue contains only hashes for the current round, never config history.
@@ -37,10 +39,12 @@ func (s *Store) migrateV7() error {
 }
 
 type rotatingConfig struct {
-	Conversion Conversion
-	Scope      string
-	Cycle      int64
-	Bytes      []byte
+	Conversion    Conversion
+	Scope         string
+	Cycle         int64
+	Bytes         []byte
+	ExportBytes   []byte
+	ExportCountry string
 }
 
 // Acquire the SQLite write lock before reading state. This also serializes
@@ -208,13 +212,19 @@ func (s *Store) claimRotation(ctx context.Context, c *rotatingConfig) (bool, err
 	}
 	eligible := false
 	for _, current := range entries {
-		if current.Available && current.CandidateHash == next {
+		if current.Available && current.Hash == c.Conversion.Hash && current.CandidateHash == next {
 			eligible = true
 			break
 		}
 	}
 	if !eligible {
 		return false, nil
+	}
+	if c.ExportBytes != nil {
+		countries, err := s.exportExitCountries(ctx, tx, map[string]string{c.Conversion.Hash: next}, "", "")
+		if err != nil || countries[c.Conversion.Hash] != c.ExportCountry {
+			return false, err
+		}
 	}
 	if _, e = tx.ExecContext(ctx, "DELETE FROM export_rotation_queue WHERE scope=? AND candidate_hash=?", c.Scope, next); e != nil {
 		return false, e
@@ -249,6 +259,16 @@ func (s *Store) nextSourceConversion(ctx context.Context, source string) (*rotat
 			}
 			continue
 		}
+		countries, e := s.exportExitCountries(ctx, s.reader(), map[string]string{item.Conversion.Hash: item.Conversion.CandidateHash}, "", "")
+		if e != nil {
+			return nil, e
+		}
+		item.ExportCountry = countries[item.Conversion.Hash]
+		item.ExportBytes, e = renderCountryExport(item.Bytes, item.ExportCountry)
+		if e != nil {
+			return nil, e
+		}
+		item.ExportBytes = append(item.ExportBytes, '\n')
 		claimed, e := s.claimRotation(ctx, item)
 		if e != nil {
 			return nil, e
@@ -304,9 +324,10 @@ func (s *Server) writeNextJSON(w http.ResponseWriter, r *http.Request, source st
 	}
 	w.Header().Set("X-Config-Count", "1")
 	w.Header().Set("X-Export-Cycle", strconv.FormatInt(item.Cycle, 10))
-	w.Header().Set("X-Content-SHA256", item.Conversion.CandidateHash)
+	setSingleExportTitle(w, countryExportLabel(item.ExportCountry), ".json")
+	w.Header().Set("X-Content-SHA256", repair.Digest(item.ExportBytes))
+	w.Header().Set("X-Candidate-SHA256", item.Conversion.CandidateHash)
 	w.Header().Set("X-Android-Import", "not-run")
 	w.Header().Set("X-Verification-Scope", "pinned-core-template; connection-is-separate")
-	w.Write(item.Bytes)
-	w.Write([]byte{'\n'})
+	w.Write(item.ExportBytes)
 }

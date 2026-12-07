@@ -313,3 +313,38 @@ func TestSuppressedRecoveryReturnsToNormalSchedule(t *testing.T) {
 		t.Fatal("deleted input caused a recovery loop", got)
 	}
 }
+
+func TestInventoryStatsUsesFirstSourceSizeForSharedIdentity(t *testing.T) {
+	s := testStore(t)
+	ctx := context.Background()
+	a, _ := newExportSource(t, s, "A", sourceURI(1)+"-a")
+	b, _ := newExportSource(t, s, "B", sourceURI(1)+"-different-size-b")
+	_, _ = newExportSource(t, s, "C", sourceURI(2))
+	first := min(a, b)
+	var wantBytes int64
+	if err := s.db.QueryRow("SELECT size FROM memberships WHERE source_id=?", first).Scan(&wantBytes); err != nil {
+		t.Fatal(err)
+	}
+	stamp := time.Now().UnixMilli()
+	if _, err := s.db.Exec("UPDATE artifacts SET expires=? WHERE id IN (SELECT artifact_id FROM memberships WHERE source_id NOT IN (?,?))", stamp, a, b); err != nil {
+		t.Fatal(err)
+	}
+	// A stored artifact can retain the size of an older raw representation.
+	if _, err := s.db.Exec("UPDATE artifacts SET size=1"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.Exec("INSERT INTO artifacts(id,hash,kind,size,created,expires) VALUES('orphan','hash','vless',1000,1,?)", stamp+60000); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.Exec("UPDATE sources SET enabled=0 WHERE id=?", first); err != nil {
+		t.Fatal(err)
+	}
+	stats, err := s.Stats(ctx)
+	if err != nil || stats.Sources != 3 || stats.Enabled != 2 || stats.GivingConfigs != 1 || stats.EmptySources != 1 || stats.Configs != 1 || stats.Bytes != wantBytes {
+		t.Fatalf("got %+v, want one shared identity with %d bytes: %v", stats, wantBytes, err)
+	}
+	header, err := s.headerStats(ctx)
+	if err != nil || header.Sources != stats.Sources || header.Fetching != stats.Fetching || header.Configs != stats.Configs {
+		t.Fatal("header disagrees with full counts", header, stats, err)
+	}
+}

@@ -1,0 +1,24 @@
+[Unit]
+Description=Recover a stalled Residential admission worker
+After=local-fs.target systemd-tmpfiles-setup.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -I /opt/config-repair/current/scripts/egress-admission-recovery.py
+RuntimeDirectory=config-repair-egress-recovery
+RuntimeDirectoryPreserve=yes
+RuntimeDirectoryMode=0700
+NoNewPrivileges=yes
+CapabilityBoundingSet=CAP_DAC_OVERRIDE
+InaccessiblePaths=/etc/config-repair
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX
+UMask=0077
+MemoryMax=64M
+TasksMax=12
+TimeoutStartSec=100s

@@ -16,6 +16,10 @@ import (
 func TestClaimAdmissionKeepsSingleExportAndWriterAvailable(t *testing.T) {
 	s := testStore(t)
 	seedRotation(t, s, 61, 2)
+	// These receipts are fresh; make an actual renewal due for the claim test.
+	if _, err := s.db.Exec("UPDATE conversion_jobs SET next_run=0"); err != nil {
+		t.Fatal(err)
+	}
 	ctx := context.Background()
 	// Prepare a real output round before simulating one slow background claim.
 	if next, err := s.prepareRotation(ctx); err != nil || next == nil {
@@ -62,6 +66,31 @@ func TestClaimAdmissionKeepsSingleExportAndWriterAvailable(t *testing.T) {
 	}
 }
 
+func TestEmptyOrdinaryPollDoesNotJoinWriterAdmission(t *testing.T) {
+	s := testStore(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	release, err := s.admitClaim(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	if job, err := s.ClaimProbe(ctx); err != nil || job != nil {
+		t.Fatalf("empty queue waited for writer admission: job=%v err=%v", job != nil, err)
+	}
+}
+
+// These admission tests need due work in both queues. Export fixtures settle
+// ordinary work in advance, allowing an empty poll to bypass the writer.
+func seedPendingClaimInputs(t *testing.T, s *Store, raws ...string) {
+	t.Helper()
+	id, err := s.Save(context.Background(), "", 0, testSource())
+	if err != nil {
+		t.Fatal(err)
+	}
+	commitProbeInputs(t, s, id, raws...)
+}
+
 func privateWorkerPost(h http.Handler, ctx context.Context, path string, body []byte) <-chan int {
 	result := make(chan int, 1)
 	go func() {
@@ -76,7 +105,7 @@ func TestPrivateClaimsLeaveWriterAvailableWhileRanking(t *testing.T) {
 	s := testStore(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	newExportSource(t, s, "admission", sourceURI(973), sourceURI(974))
+	seedPendingClaimInputs(t, s, sourceURI(973), sourceURI(974))
 	j, err := s.ClaimEgress(ctx)
 	if err != nil || j == nil {
 		t.Fatal("fixture claim", err)
@@ -128,6 +157,7 @@ func TestPrivateClaimsLeaveWriterAvailableWhileRanking(t *testing.T) {
 	if code := <-ordinary; code != http.StatusOK {
 		t.Fatal("ordinary claim retained writer while waiting", code)
 	}
+	pendingCount(t, s.db, 1, "SELECT count(*) FROM conversion_jobs WHERE token!=''")
 	if err = block.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -138,9 +168,9 @@ func TestPrivateClaimsLeaveWriterAvailableWhileRanking(t *testing.T) {
 
 func TestPrivateClaimWriterAdmissionCancellation(t *testing.T) {
 	s := testStore(t)
-	newExportSource(t, s, "claimadmission", sourceURI(975))
+	seedPendingClaimInputs(t, s, sourceURI(975))
 	h := s.PrivateProbeHandler()
-	for _, path := range []string{"/egress/claim", "/%63laim"} {
+	for _, path := range []string{"/egress/claim", "/egress/%63laim", "/claim", "/%63laim"} {
 		t.Run(path, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
@@ -166,6 +196,7 @@ func TestPrivateClaimWriterAdmissionCancellation(t *testing.T) {
 			}
 			waitAdmission(t, &s.operations, 0, 0)
 			pendingCount(t, s.db, 0, "SELECT count(*) FROM egress_jobs WHERE token!=''")
+			pendingCount(t, s.db, 0, "SELECT count(*) FROM conversion_jobs WHERE token!=''")
 		})
 	}
 }

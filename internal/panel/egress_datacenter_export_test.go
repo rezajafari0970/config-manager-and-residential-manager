@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"net/url"
 	"strings"
 	"testing"
 
@@ -18,9 +19,9 @@ func TestDatacenterRejectedSubscription(t *testing.T) {
 	}
 	handler := app.Handler()
 	module := egressModule{app}
-	url := module.datacenterRejectedURL()
+	feedURL := module.datacenterRejectedURL()
 	ctx := context.Background()
-	if rr := exportRequest(t, handler, "GET", url); rr.Code != http.StatusNoContent || rr.Header().Get("X-Config-Count") != "0" {
+	if rr := exportRequest(t, handler, "GET", feedURL); rr.Code != http.StatusNoContent || rr.Header().Get("X-Config-Count") != "0" {
 		t.Fatalf("empty feed: %d", rr.Code)
 	}
 	complete := func(hosting bool) egress.Job {
@@ -49,19 +50,22 @@ func TestDatacenterRejectedSubscription(t *testing.T) {
 	newExportSource(t, s, "hosting", raw)
 	held := complete(true)
 	newExportSource(t, s, "duplicate", raw+"-alias")
+	wantName := "🇹🇷 Türkiye"
 	check := func(want bool) {
 		t.Helper()
-		rr := exportRequest(t, handler, "GET", url)
+		rr := exportRequest(t, handler, "GET", feedURL)
 		if !want {
 			if rr.Code != http.StatusNoContent || rr.Body.Len() != 0 || rr.Header().Get("X-Config-Count") != "0" {
 				t.Fatalf("rejected feed should be empty: %d", rr.Code)
 			}
 			return
 		}
-		if rr.Code != http.StatusOK || rr.Body.String() != raw || rr.Header().Get("X-Config-Count") != "1" || rr.Header().Get("X-Verification-Scope") != "ads-datacenter-rejection" {
+		got, parseErr := url.Parse(rr.Body.String())
+		if rr.Code != http.StatusOK || parseErr != nil || got.Fragment != wantName || strings.SplitN(rr.Body.String(), "#", 2)[0] != strings.SplitN(raw, "#", 2)[0] ||
+			rr.Header().Get("X-Config-Count") != "1" || rr.Header().Get("X-Verification-Scope") != "ads-datacenter-rejection" {
 			t.Fatalf("wrong raw membership: %d, count %s", rr.Code, rr.Header().Get("X-Config-Count"))
 		}
-		head := exportRequest(t, handler, "HEAD", url)
+		head := exportRequest(t, handler, "HEAD", feedURL)
 		if head.Code != rr.Code || head.Body.Len() != 0 || head.Header().Get("X-Content-SHA256") != rr.Header().Get("X-Content-SHA256") {
 			t.Fatal("HEAD must report membership without serving bytes")
 		}
@@ -75,12 +79,12 @@ func TestDatacenterRejectedSubscription(t *testing.T) {
 			URL   string `json:"raw_url"`
 		} `json:"datacenter_rejections"`
 	}
-	if summary.Code != 200 || json.Unmarshal(summary.Body.Bytes(), &state) != nil || len(state.Links) != 4 || state.Rejections.Count != 1 || state.Rejections.URL != url {
+	if summary.Code != 200 || json.Unmarshal(summary.Body.Bytes(), &state) != nil || len(state.Links) != 4 || state.Rejections.Count != 1 || state.Rejections.URL != feedURL {
 		t.Fatal("dashboard count/link mismatch", summary.Code)
 	}
 	dcToken := s.digest("egress-export-v2", "datacenter-rejected")
 	residentialToken := s.digest("egress-export-v2", "all")
-	for _, wrong := range []string{strings.Replace(url, dcToken, residentialToken, 1), strings.Replace(state.Links["raw.txt"], residentialToken, dcToken, 1)} {
+	for _, wrong := range []string{strings.Replace(feedURL, dcToken, residentialToken, 1), strings.Replace(state.Links["raw.txt"], residentialToken, dcToken, 1)} {
 		if rr := exportRequest(t, handler, "GET", wrong); rr.Code != http.StatusNotFound {
 			t.Fatal("token authorized across feeds", rr.Code)
 		}
@@ -94,6 +98,19 @@ func TestDatacenterRejectedSubscription(t *testing.T) {
 	check(true)
 	entries, err := datacenterRejectedEntries(ctx, s.db)
 	if err != nil || len(entries) != 1 {
+		t.Fatal(entries, err)
+	}
+	// Expired geolocation invalidates the already-spooled label, while the
+	// diagnostic hold and its representative still remain visible.
+	if _, err = s.db.Exec("UPDATE egress_geo_results SET valid_until=0 WHERE hash=?", held.Hash); err != nil {
+		t.Fatal(err)
+	}
+	if current, err := s.verifiedSnapshotCurrent(ctx, rawScope{datacenterRejected: true}, entries); err != nil || current {
+		t.Fatal("expired country must fence the captured name", err)
+	}
+	wantName = "🌐 Unknown"
+	check(true)
+	if entries, err = datacenterRejectedEntries(ctx, s.db); err != nil || len(entries) != 1 {
 		t.Fatal(entries, err)
 	}
 	if _, err = s.db.Exec("INSERT INTO egress_iran_guard(identity,state,first_seen) VALUES(?,'QUARANTINED',1)", entries[0].ID); err != nil {

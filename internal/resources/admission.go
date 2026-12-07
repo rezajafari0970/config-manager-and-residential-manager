@@ -147,7 +147,14 @@ func (g *Controller) Capacity(maximum int, now time.Time) int {
 		// Sustained pressure is not quiet recovery time.
 		g.changed = now
 	} else if target > g.current && now.Sub(g.changed) >= recovery {
-		g.current = min(target, g.current+1)
+		// Network probes wait on remote I/O. After sustained quiet recovery,
+		// restore at most a quarter of the configured ceiling per recovery
+		// window. Preserve gradual ramp-up and the immediate pressure cutoff.
+		step := 1
+		if _, ok := policy.(NetworkProbes); ok && target >= maximum/2 {
+			step = max(1, maximum/4)
+		}
+		g.current = min(target, g.current+step)
 		g.changed = now
 	}
 	g.maximum = maximum

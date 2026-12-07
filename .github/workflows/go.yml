@@ -6,14 +6,29 @@ on:
   workflow_dispatch:
 permissions:
   contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
-  checks:
+  suites:
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 55
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [static, race-panel-a-e, race-panel-f-p, race-panel-rest, race-other, integration]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
           go-version: '1.27.1'
-          cache: false
-      - run: bash scripts/check.sh
+          cache: true
+      - run: bash scripts/check.sh "${{ matrix.suite }}"
+
+  checks:
+    needs: suites
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - run: test "${{ needs.suites.result }}" = success

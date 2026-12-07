@@ -71,6 +71,7 @@ func TestUnmeasuredFirstSurvivesWithdrawalRefetchAndRestart(t *testing.T) {
 
 func TestV50ReopensOnlyProvenSingleUnmeasuredReceipts(t *testing.T) {
 	s := testStore(t)
+	useHistoricalEgressMetricSchema(t, s)
 	ctx := context.Background()
 	type mode struct {
 		name, code       string

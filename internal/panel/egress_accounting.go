@@ -1,6 +1,9 @@
 package panel
 
-import "context"
+import (
+	"context"
+	"fmt"
+)
 
 // Every public count and queue partition uses the same durable identity
 // representative. Archive bytes and staging are storage, not pending work.
@@ -25,27 +28,28 @@ func (inventory egressInventoryCounts) accounting(ctx context.Context, q databas
 	if err != nil {
 		return nil, err
 	}
-	var raws, retainedOutside, outside, deleted, staged, stagedMissing int
+	var raws, deleted, staged, stagedMissing int
 	err = q.QueryRowContext(ctx, `SELECT
  (SELECT count(DISTINCT raw_hash) FROM memberships),
- (SELECT count(*) FROM egress_unique u JOIN egress_inventory j ON j.hash=u.hash WHERE j.ever_accepted=1 AND NOT EXISTS(SELECT 1 FROM memberships m WHERE m.artifact_id=u.identity)),
- (SELECT count(*) FROM egress_unique u JOIN egress_inventory j ON j.hash=u.hash WHERE NOT EXISTS(SELECT 1 FROM memberships m WHERE m.artifact_id=u.identity)),
  (SELECT count(*) FROM egress_unique u JOIN egress_jobs j ON j.hash=u.hash WHERE j.state='DELETED'),
  (SELECT count(DISTINCT t.hash) FROM sources s JOIN staged t ON t.token=s.lease_token AND t.source_id=s.id
    WHERE s.enabled=1 AND s.lease_until>?),
  (SELECT count(DISTINCT t.hash) FROM sources s JOIN staged t ON t.token=s.lease_token AND t.source_id=s.id
    WHERE s.enabled=1 AND s.lease_until>? AND NOT EXISTS(SELECT 1 FROM egress_jobs j WHERE j.hash=t.hash)
-   AND NOT EXISTS(SELECT 1 FROM input_exclusions x WHERE x.identity=t.identity))`, now, now).Scan(&raws, &retainedOutside, &outside, &deleted, &staged, &stagedMissing)
+   AND NOT EXISTS(SELECT 1 FROM input_exclusions x WHERE x.identity=t.identity))`, now, now).Scan(&raws, &deleted, &staged, &stagedMissing)
 	if err != nil {
 		return nil, err
 	}
 	var routeEligible, eligible, known, published, templates, identities int
 	err = q.QueryRowContext(ctx, `SELECT
  (SELECT count(*) FROM egress_eligible),(SELECT count(*) FROM egress_network_eligible),(SELECT count(*) FROM egress_geo_eligible),
- (SELECT count(*) FROM egress_export_eligible),(SELECT count(DISTINCT candidate_hash) FROM egress_export_eligible),
- (SELECT count(*) FROM egress_unique u JOIN egress_export_eligible e ON e.hash=u.hash)`).Scan(&routeEligible, &eligible, &known, &published, &templates, &identities)
+ count(*),count(DISTINCT e.candidate_hash),count(u.hash)
+ FROM egress_export_eligible e LEFT JOIN egress_unique u ON u.hash=e.hash`).Scan(&routeEligible, &eligible, &known, &published, &templates, &identities)
 	if err != nil {
 		return nil, err
+	}
+	if published > known || known > eligible || eligible > routeEligible || published != identities || templates > published {
+		return nil, fmt.Errorf("inconsistent residential publication counts")
 	}
 	// Count holds by the last credible adverse observation. A later incomplete
 	// receipt does not release a hold. Scope the partition to current split proofs.
@@ -82,12 +86,12 @@ func (inventory egressInventoryCounts) accounting(ctx context.Context, q databas
 	awaiting := renewal["paused"] + renewal["running"] + renewal["due"] + renewal["scheduled"] + renewal["cached"]
 	return map[string]any{
 		"at": now, "unit": "collector_identity", "live_versions": inventory.total, "current_identities": current, "current_versions": raws,
-		"current_live_versions": inventory.total - outside, "archive_versions": outside, "deleted_versions": deleted,
+		"current_live_versions": inventory.total - inventory.withdrawn, "archive_versions": inventory.withdrawn, "deleted_versions": deleted,
 		"coverage_missing": missing, "staged_coverage_missing": stagedMissing, "staged_versions": staged,
 		"archive_recovery":   archive,
 		"first_assessment":   firstProgress,
 		"current_assessment": map[string]int{"tested": currentTested, "awaiting": currentAwaiting, "excluded": currentExcluded, "missing": missing, "interrupted": interrupted, "exhausted": exhausted},
-		"awaiting_first":     inventory.first, "assessed_versions": inventory.assessed, "retained_outside_current": retainedOutside,
+		"awaiting_first":     inventory.first, "assessed_versions": inventory.assessed, "retained_outside_current": inventory.retainedWithdrawn,
 		"queue":   inventory.queue,
 		"renewal": renewal, "safety_review": safety,
 		"publication": map[string]int{"retained": inventory.retained, "awaiting_proof": awaiting, "route_verified": routeEligible, "eligible": eligible,
@@ -111,7 +115,7 @@ func egressRenewalCounts(ctx context.Context, q databaseQuery, now int64) (map[s
    WHEN r.hash IS NOT NULL THEN 'route_or_health_loss'
    WHEN j.paused!=0 THEN 'paused'
    WHEN j.token!='' AND j.lease_until>? THEN 'running'
-   WHEN j.hash NOT IN (SELECT hash FROM egress_work) THEN 'cached'
+   WHEN NOT EXISTS(SELECT 1 FROM egress_work w WHERE w.hash=j.hash) THEN 'cached'
    WHEN j.next_run<=? OR (j.tested>0 AND j.retry_streak=0 AND j.valid_until>? AND j.valid_until<=?) THEN 'due'
    ELSE 'scheduled' END AS bucket
  FROM egress_inventory j JOIN egress_unique u ON u.hash=j.hash

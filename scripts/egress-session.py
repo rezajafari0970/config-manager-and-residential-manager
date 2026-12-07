@@ -3,7 +3,7 @@
 The error-page IP is a report by the authenticated Ads TLS peer, not a signed
 Google diagnostic contract. The second HTTP authority is recorded separately.
 """
-import asyncio,hashlib,ipaddress,json,pathlib,re,ssl,struct,sys,time,uuid
+import functools,hashlib,ipaddress,json,pathlib,re,struct,sys,time,uuid
 def target_registry(values=None):
  if values is None:
   values=json.loads((pathlib.Path(__file__).resolve().parents[1]/'internal/egress/targets.json').read_text())
@@ -18,7 +18,12 @@ try:DEFAULT_TARGETS=target_registry()
 except FileNotFoundError:DEFAULT_TARGETS=[]
 DOMAINS=[t['domain'] for t in DEFAULT_TARGETS if t['role']=='ads']
 CONTROLS=[t['domain'] for t in DEFAULT_TARGETS if t['role']=='control']
-TLS_CONTEXT=ssl.create_default_context();TLS_CONTEXT.set_alpn_protocols(['http/1.1'])
+@functools.cache
+def tls_context():
+ # The supervisor imports the registry but never opens these TLS streams.
+ import ssl
+ context=ssl.create_default_context();context.set_alpn_protocols(['http/1.1'])
+ return context
 def digest(b):return hashlib.sha256(b).hexdigest()
 def now():return int(time.time()*1000)
 def authority(cert,name):
@@ -69,8 +74,10 @@ def socks_target(domain,control_ipv4=None):
  if domain=='one.one.one.one':return b'\x04'+ipaddress.ip_address('2606:4700:4700::1111').packed
  host=domain.encode('ascii');return b'\x03'+bytes([len(host)])+host
 async def measure(domain,variant,wave,timeout,control_ipv4=None,target=None):
+ import asyncio,ssl
  target=target or next((t for t in DEFAULT_TARGETS if t['domain']==domain),None)
  if target is None:raise ValueError('target_driver_missing')
+ context=tls_context()
  nonce=uuid.uuid4().hex;writer=None
  row=dict(domain=domain,variant=variant,wave=wave,at=now(),transport='tcp',nonce=nonce,connection=nonce,ip='',family=0,tls=False,same_stream=False,echo=False,actual_ads=False,code='unavailable',certificate='',response='',first_status=0,echo_status=0,diagnostic_authority=False,request_bytes=0,response_bytes=0,response_complete=False)
  try:
@@ -85,7 +92,7 @@ async def measure(domain,variant,wave,timeout,control_ipv4=None,target=None):
    if typ==3:n=(await reader.readexactly(1))[0]
    if n is None:raise ValueError('socks_address')
    await reader.readexactly(n+2)
-   await writer.start_tls(TLS_CONTEXT,server_hostname=domain,ssl_handshake_timeout=timeout)
+   await writer.start_tls(context,server_hostname=domain,ssl_handshake_timeout=timeout)
    tls=writer.get_extra_info('ssl_object');row.update(tls=True,certificate=digest(tls.getpeercert(binary_form=True)))
    async def get(host,path,close,method="GET"):
     request=(method+' '+path+' HTTP/1.1\r\nHost: '+host+'\r\nUser-Agent: Shen-Egress-Audit/3\r\nCache-Control: no-cache\r\nAccept-Encoding: identity\r\nConnection: '+('close' if close else 'keep-alive')+'\r\n\r\n').encode()
@@ -166,7 +173,9 @@ def missing_family_controls(samples,targets,conditional):
     present.add(t['group'])
  return result
 async def session(req):
+ import asyncio
  registry=target_registry(req.get('targets'));limit=asyncio.Semaphore(12)
+ tls_context()  # Load trust roots before starting any observation deadlines.
  targets=[t for t in registry if not t.get('when_ads_family')]
  conditional=[t for t in registry if t.get('when_ads_family')]
  async def run(t,n):
@@ -198,4 +207,6 @@ async def session(req):
   for i in range(waves):groups.append(await wave(start+i,targets))
  else:groups=await asyncio.gather(*(wave(start+i,targets,i*.15) for i in range(waves)))
  return [row for rows in groups for row in rows]
-if __name__=='__main__':print(json.dumps(asyncio.run(session(json.load(sys.stdin)))))
+if __name__=='__main__':
+ import asyncio
+ print(json.dumps(asyncio.run(session(json.load(sys.stdin)))))

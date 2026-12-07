@@ -73,9 +73,18 @@ func exportRequest(t *testing.T, h http.Handler, method, url string) *httptest.R
 }
 func assertExportLines(t *testing.T, h http.Handler, url string, expected map[string][]byte) {
 	t.Helper()
+	assertNamedExportLines(t, h, url, expected, "🌐 Unknown")
+}
+func assertNamedExportLines(t *testing.T, h http.Handler, url string, expected map[string][]byte, label string) {
+	t.Helper()
 	rr := exportRequest(t, h, "GET", url)
-	if rr.Code != 200 || (rr.Header().Get("Content-Type") != "text/plain; charset=utf-8" && rr.Header().Get("Content-Type") != "application/json; charset=utf-8") || rr.Header().Get("Content-Disposition") != "inline" {
+	if rr.Code != 200 || (rr.Header().Get("Content-Type") != "text/plain; charset=utf-8" && rr.Header().Get("Content-Type") != "application/json; charset=utf-8") || !strings.HasPrefix(rr.Header().Get("Content-Disposition"), "inline") {
 		t.Fatal("bad export response", rr.Code)
+	}
+	published := map[string][]byte{}
+	for _, candidate := range expected {
+		b := expectedCountryExport(t, candidate, label)
+		published[repair.Digest(b)] = b
 	}
 	seen := map[string]bool{}
 	for _, line := range exportObjects(t, rr.Body.Bytes()) {
@@ -83,7 +92,7 @@ func assertExportLines(t *testing.T, h http.Handler, url string, expected map[st
 			continue
 		}
 		hash := repair.Digest(line)
-		if seen[hash] || !bytes.Equal(expected[hash], line) {
+		if seen[hash] || !bytes.Equal(published[hash], line) {
 			t.Fatal("unowned, duplicate or modified candidate")
 		}
 		seen[hash] = true
@@ -380,4 +389,53 @@ func exportObjects(t *testing.T, body []byte) [][]byte {
 		return out
 	}
 	return bytes.Split(bytes.TrimSpace(body), []byte{'\n'})
+}
+
+func TestAggregateExportRetriesWithdrawnMembership(t *testing.T) {
+	s := testStore(t)
+	keep := sourceURI(17)
+	remove := sourceURI(18)
+	source, _ := newExportSource(t, s, "withdraw-before-publish", keep, remove)
+	app, err := NewServer(s, "http://127.0.0.1:18191")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Reads use the WAL reader. Holding the only writer pauses the HTTP
+	// response precisely at its final eligibility check, after both blobs are read.
+	tx, err := s.db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	wait := s.db.Stats().WaitCount
+	response := httptest.NewRecorder()
+	request := httptest.NewRequest("GET", app.exportURL(source, false), nil)
+	done := make(chan struct{})
+	go func() {
+		app.Handler().ServeHTTP(response, request)
+		close(done)
+	}()
+	until := time.Now().Add(5 * time.Second)
+	for s.db.Stats().WaitCount == wait {
+		if time.Now().After(until) {
+			t.Fatal("export did not reach final writer check")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if _, err = tx.Exec("DELETE FROM memberships WHERE source_id=? AND raw_hash=?", source, repair.Digest([]byte(remove))); err != nil {
+		t.Fatal(err)
+	}
+	if err = tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("export did not finish after source withdrawal")
+	}
+	rows := exportObjects(t, response.Body.Bytes())
+	expected := expectedCountryExport(t, convert.Prepare([]byte(keep)).Candidates[0].Config, "🌐 Unknown")
+	if response.Code != 200 || response.Header().Get("X-Config-Count") != "1" || len(rows) != 1 || !bytes.Equal(rows[0], expected) {
+		t.Fatalf("withdrawn profile was not removed before export: status=%d count=%s rows=%d", response.Code, response.Header().Get("X-Config-Count"), len(rows))
+	}
 }
