@@ -48,7 +48,7 @@ func TestEgressConcurrentLanesRankAfterCommit(t *testing.T) {
 
 func TestQueuedEgressRankCancelsIndependentlyOfOrdinaryClaims(t *testing.T) {
 	s := testStore(t)
-	newExportSource(t, s, "cancel-rank", sourceURI(963))
+	seedPendingClaimInputs(t, s, sourceURI(963))
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	resume, err := s.egressRanks.acquire(ctx, false)
@@ -64,7 +64,7 @@ func TestQueuedEgressRankCancelsIndependentlyOfOrdinaryClaims(t *testing.T) {
 		result <- err
 	}()
 	waitAdmission(t, &s.egressRanks, 0, 1)
-	if _, err := s.ClaimProbe(ctx); err != nil {
+	if job, err := s.ClaimProbe(ctx); err != nil || job == nil {
 		t.Fatal("ordinary claim waited for Residential ranking", err)
 	}
 	if err := s.Ping(ctx); err != nil {
