@@ -12,16 +12,20 @@ const endpointPreflightReceipt = `r.tested>0 AND r.core='passed' AND r.connectio
 
 // Match the worker's reported candidate, pipeline and explicit sandbox
 // attempt before shelving a withdrawn raw. A legacy or partial result with
-// missing provenance stays eligible for a confirming attempt.
+// missing provenance stays eligible for a confirming attempt. The usual first
+// attempt can be matched directly from the document. Later attempts and older
+// JSON shapes retain the full per-element check.
 const matchingEndpointAttempt = `length(r.candidate_hash)=64 AND json_extract(e.metadata,'$.raw_sha256')=r.hash
  AND json_extract(e.metadata,'$.pipeline')=r.version
  AND json_extract(e.metadata,'$.candidate_sha256')=r.candidate_hash
  AND json_extract(e.metadata,'$.code')=r.code
- AND EXISTS(SELECT 1 FROM json_each(e.metadata,'$.attempts') a
+ AND (json_extract(e.metadata,'$.attempts[0].sha256','$.attempts[0].core','$.attempts[0].connection','$.attempts[0].code')
+      = json_array(r.candidate_hash,'passed','not_run',r.code)
+ OR EXISTS(SELECT 1 FROM json_each(e.metadata,'$.attempts') a
  WHERE json_extract(a.value,'$.sha256')=r.candidate_hash
  AND json_extract(a.value,'$.core')='passed'
  AND json_extract(a.value,'$.connection')='not_run'
- AND json_extract(a.value,'$.code')=r.code)`
+ AND json_extract(a.value,'$.code')=r.code))`
 
 func endpointRetryAllowed(hash, now, version string) string {
 	return `NOT EXISTS(SELECT 1 FROM conversion_results r

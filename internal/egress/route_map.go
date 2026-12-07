@@ -1,9 +1,6 @@
 package egress
 
-import (
-	"encoding/hex"
-	"sort"
-)
+import "sort"
 
 const RouteMapVersion = "ads-route-map.v2"
 
@@ -40,9 +37,24 @@ type RouteMap struct {
 	Scope            string        `json:"scope"`
 }
 
+var hexDigit = func() [256]bool {
+	var valid [256]bool
+	for _, c := range []byte("0123456789abcdefABCDEF") {
+		valid[c] = true
+	}
+	return valid
+}()
+
 func routeHexBytes(s string, n int) bool {
-	b, err := hex.DecodeString(s)
-	return err == nil && len(b) == n
+	if len(s) != 2*n {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if !hexDigit[s[i]] {
+			return false
+		}
+	}
+	return true
 }
 
 func boundCore(driver, core, sha string) bool {
@@ -91,10 +103,23 @@ func routeValid(s Sample, r Report) bool {
 	return s.Wave >= 1 && s.Wave <= r.Waves && validSource(s, r)
 }
 
+type routeSampleKey struct{ variant, domain string }
+type routeSampleGroup struct {
+	rows                   []*Sample
+	stableIPv4, stableIPv6 bool
+}
+
+// A group with zero valid rows records an attempted but unobservable target.
+type routeSamples map[routeSampleKey]*routeSampleGroup
+
 // ObserveRoutes is the shared per-domain evidence engine. The compiled registry
 // selects measurement destinations, not a hidden all-or-nothing decision rule.
 // Publication remains a separate deployment policy: discovery cannot authorize it.
 func ObserveRoutes(r Report, p Plan, hash string, now int64, targets []Target) RouteMap {
+	return observeRoutes(r, p, hash, now, targets, make(routeSamples))
+}
+
+func observeRoutes(r Report, p Plan, hash string, now int64, targets []Target, buckets routeSamples) RouteMap {
 	out := RouteMap{Version: RouteMapVersion, State: "UNKNOWN", Coverage: "UNKNOWN", Health: "unknown", Domains: []DomainRoute{}, SplitDomains: []string{}, SharedDomains: []string{}, Unresolved: []string{}, Scope: "Finite TCP/HTTP1.1 source observations; exact raw and template; two paired same-family control groups including a non-Ads Google hostname in two waves per separated domain; rotating Ads exits allowed; no physical-proxy, ISP, QUIC or all-domain proof; route map only; publication requires a separately verified named profile"}
 	// Preserve an independent IR veto even when the second variant is missing.
 	out.IranObserved = Iran(r, p, hash, now) != nil
@@ -112,16 +137,38 @@ func ObserveRoutes(r Report, p Plan, hash string, now int64, targets []Target) R
 	}
 	// Reject every instance of a replayed connection, not just the second copy.
 	connections := connectionCounts(r)
-	buckets := map[string][]Sample{}
 	earliest := r.Finished
-	for _, s := range r.Samples {
+	for i := range r.Samples {
+		s := &r.Samples[i]
 		t, ok := registry[s.Domain]
-		if !ok || (s.Variant != "raw" && s.Variant != "template") || !routeValid(s, r) || s.ActualAds != (t.Role == "ads") || connections[s.Connection] != 1 {
+		if !ok || (s.Variant != "raw" && s.Variant != "template") {
 			continue
 		}
-		buckets[s.Variant+"|"+s.Domain] = append(buckets[s.Variant+"|"+s.Domain], s)
+		key := routeSampleKey{s.Variant, s.Domain}
+		group := buckets[key]
+		if group == nil {
+			group = &routeSampleGroup{}
+			buckets[key] = group
+		}
+		if !routeValid(*s, r) || s.ActualAds != (t.Role == "ads") || connections[s.Connection] != 1 {
+			continue
+		}
+		group.rows = append(group.rows, s)
 		if s.At < earliest {
 			earliest = s.At
+		}
+	}
+	// Cache the comparison across Ads samples. Each control still needs one
+	// stable source across two different waves of the same address family.
+	for _, target := range targets {
+		if target.Role != "control" {
+			continue
+		}
+		for _, variant := range p.Variants {
+			if group := buckets[routeSampleKey{variant.Name, target.Domain}]; group != nil {
+				group.stableIPv4 = routeStable(group.rows, 4)
+				group.stableIPv6 = routeStable(group.rows, 6)
+			}
 		}
 	}
 	for _, t := range targets {
@@ -130,7 +177,10 @@ func ObserveRoutes(r Report, p Plan, hash string, now int64, targets []Target) R
 		}
 		d := DomainRoute{Domain: t.Domain, Group: t.Group, State: "UNRESOLVED"}
 		for _, v := range p.Variants {
-			rows := buckets[v.Name+"|"+t.Domain]
+			var rows []*Sample
+			if group := buckets[routeSampleKey{v.Name, t.Domain}]; group != nil {
+				rows = group.rows
+			}
 			observed, paired, overlap, healthy := map[int]bool{}, map[int]bool{}, map[int]bool{}, map[int]bool{}
 			sources := map[string]bool{}
 			poolOverlap, unsharedObservation := false, false
@@ -146,8 +196,12 @@ func ObserveRoutes(r Report, p Plan, hash string, now int64, targets []Target) R
 					if c.Role != "control" {
 						continue
 					}
-					controls := buckets[v.Name+"|"+c.Domain]
-					for _, b := range controls {
+					controls := buckets[routeSampleKey{v.Name, c.Domain}]
+					if controls == nil {
+						continue
+					}
+					stable := (a.Family == 4 && controls.stableIPv4) || (a.Family == 6 && controls.stableIPv6)
+					for _, b := range controls.rows {
 						if b.Family != a.Family {
 							continue
 						}
@@ -157,7 +211,7 @@ func ObserveRoutes(r Report, p Plan, hash string, now int64, targets []Target) R
 								overlap[a.Wave] = true
 								shared = true
 							}
-						} else if b.Wave == a.Wave && routeStable(controls, a.Family) {
+						} else if b.Wave == a.Wave && stable {
 							groups[c.Group] = true
 						}
 					}
@@ -214,20 +268,30 @@ func ObserveRoutes(r Report, p Plan, hash string, now int64, targets []Target) R
 	return out
 }
 
-func routeStable(rows []Sample, family int) bool {
-	sources, waves := map[string]bool{}, map[int]bool{}
+func routeStable(rows []*Sample, family int) bool {
+	var source string
+	var firstWave int
+	multipleWaves := false
 	for _, s := range rows {
-		if s.Family == family {
-			sources[s.Source], waves[s.Wave] = true, true
+		if s.Family != family {
+			continue
+		}
+		if source == "" {
+			source, firstWave = s.Source, s.Wave
+		} else if source != s.Source {
+			return false
+		}
+		if s.Wave != firstWave {
+			multipleWaves = true
 		}
 	}
-	return len(sources) == 1 && len(waves) >= 2
+	return multipleWaves
 }
 
 // Every copy of a repeated connection is invalid, including other attempts.
 // The driver serializes each attempt only once; namespaces never cross jobs.
 func connectionCounts(r Report) map[string]int {
-	counts := map[string]int{}
+	counts := make(map[string]int, len(r.Samples))
 	for _, s := range r.Samples {
 		counts[s.Connection]++
 	}

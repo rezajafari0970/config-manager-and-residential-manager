@@ -23,7 +23,7 @@ if __name__ == '__main__':
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     os.execv(sys.argv[3], sys.argv[3:])
 
-import argparse, base64, concurrent.futures, contextlib, copy, fcntl, hashlib, ipaddress
+import argparse, base64, concurrent.futures, contextlib, copy, errno, fcntl, hashlib, ipaddress
 import json, os, pathlib, signal, subprocess, importlib.util, select
 import tempfile, threading, time, urllib.request, uuid
 
@@ -187,7 +187,7 @@ class Sandbox:
         except BaseException:
             self.__exit__(None,None,None);raise
     def network_command(self): return [IP,'netns','exec',self.name]
-    def launch_command(self): return ['/usr/bin/python3',str(pathlib.Path(__file__).resolve()),'--sandbox-launch',str(self.cg)]
+    def launch_command(self): return ['/usr/bin/python3','-I','-S',str(pathlib.Path(__file__).resolve()),'--sandbox-launch',str(self.cg)]
     def net(self,args,**kw): return cmd(self.network_command()+args,**kw)
     def stop_relay(self):
         if self.relay:
@@ -283,6 +283,48 @@ class Sandbox:
             except OSError:time.sleep(.05)
         if self.temp:self.temp.cleanup()
 
+def listener_ready(box, process, early=False):
+    """Observe the listener inside the slot and wake immediately on core exit."""
+    if process.poll() is not None:
+        return False
+    if early and not hasattr(os, 'pidfd_open'):
+        return None
+    try:
+        exit_fd = os.pidfd_open(process.pid)
+    except ProcessLookupError:
+        return False
+    except OSError as err:
+        if early and err.errno in (errno.ENOSYS, errno.EPERM, errno.EACCES, errno.EINVAL):
+            return None
+        raise
+    try:
+        args = ['/usr/bin/python3', '-I', '-S', str(pathlib.Path(__file__).with_name('egress-listener.py')), str(exit_fd)]
+        if early:
+            args.append('--early')
+        result = box.net(args, pass_fds=(exit_fd,), timeout=63)
+    finally:
+        os.close(exit_fd)
+    return result.stdout.strip() == b'ready' and process.poll() is None
+
+def ordinary_listener_ready(box, process):
+    # Quickly notice a typical startup inside the first namespace entry. If the
+    # core is slow, keep the old 29 subsequent observations and spacing.
+    first = listener_ready(box, process, early=True)
+    if first:
+        return True
+    # Kernels without pidfd support keep the original immediate first check.
+    for attempt in range(0 if first is None else 1, 30):
+        if process.poll() is not None:
+            return False
+        if attempt:
+            time.sleep(.1)
+            if process.poll() is not None:
+                return False
+        check = box.net(['/usr/bin/python3', '-c', 'import socket; s=socket.socket();s.settimeout(.1);print(s.connect_ex(("127.0.0.1",10808)))'])
+        if check.stdout.strip() == b'0':
+            return process.poll() is None
+    return False
+
 def test_candidate(box,candidate,timeout,validated_sha256=None,session_check=None):
     b=base64.b64decode(candidate['config'],validate=True)
     if digest(b)!=candidate['sha256']: raise ValueError('candidate_hash_mismatch')
@@ -318,13 +360,7 @@ def test_candidate(box,candidate,timeout,validated_sha256=None,session_check=Non
     box.policy(resolved);runtime_bytes=b;result['runtime_sha256']=digest(runtime_bytes)
     p=box.launch(runtime_bytes);codes=[];curl_errors=[]
     # Readiness waits are local and do not reject slow remote proxies with TCP ping.
-    ready=False
-    for _ in range(30):
-        if p.poll() is not None:break
-        port=10808
-        check=box.net(['/usr/bin/python3','-c','import socket,sys; s=socket.socket();s.settimeout(.1); print(s.connect_ex(("127.0.0.1",int(sys.argv[1]))))',str(port)])
-        if check.stdout.strip()==b'0':ready=True;break
-        time.sleep(.1)
+    ready=ordinary_listener_ready(box,p)
     if session_check is not None:
         try:
             if ready:

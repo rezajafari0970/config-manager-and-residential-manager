@@ -2,6 +2,9 @@ package panel
 
 import (
 	"context"
+	"database/sql"
+	"encoding/json"
+	"strings"
 	"testing"
 
 	"github.com/rezajafari0970/config-manager-and-residential-manager/internal/convert"
@@ -83,4 +86,44 @@ func TestConversionFirstReceiptUsesExactCurrentMembershipWithoutEgressOwner(t *t
 	}
 	pendingCount(t, s.db, 1, `SELECT count(*) FROM conversion_first_assessed a JOIN conversion_results r
  ON r.hash=a.hash AND r.tested=a.tested AND r.version=a.version WHERE a.identity=? AND r.hash=? AND r.connection='failed'`, identity, job.Hash)
+}
+
+func TestWithdrawnEndpointAttemptRequiresOneMatchingRecord(t *testing.T) {
+	db, err := sql.Open("sqlite", ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	raw := strings.Repeat("a", 64)
+	candidate := strings.Repeat("b", 64)
+	const code = "endpoint_dns_failed"
+	good := probe.Attempt{SHA256: candidate, Core: "passed", Connection: "not_run", Code: code}
+	wrongCore, wrongCandidate := good, good
+	wrongCore.Core = "blocked"
+	wrongCandidate.SHA256 = raw
+	for _, tc := range []struct {
+		name     string
+		attempts any
+		want     bool
+	}{
+		{"first", []probe.Attempt{good}, true},
+		{"later", []probe.Attempt{wrongCandidate, good}, true},
+		{"legacy keyed attempts", map[string]probe.Attempt{"old": good}, true},
+		{"split evidence", []probe.Attempt{wrongCore, wrongCandidate}, false},
+		{"incomplete", []map[string]string{{"sha256": candidate, "code": code}}, false},
+		{"empty", []probe.Attempt{}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			doc, err := json.Marshal(map[string]any{"raw_sha256": raw, "pipeline": "v1", "candidate_sha256": candidate, "code": code, "attempts": tc.attempts})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var match bool
+			q := `WITH r(hash,version,candidate_hash,code) AS (VALUES(?1,'v1',?2,?3)),e(metadata) AS (VALUES(?4))
+   SELECT EXISTS(SELECT 1 FROM r,e WHERE ` + matchingEndpointAttempt + `)`
+			if err = db.QueryRow(q, raw, candidate, code, string(doc)).Scan(&match); err != nil || match != tc.want {
+				t.Fatalf("match=%t want=%t err=%v", match, tc.want, err)
+			}
+		})
+	}
 }

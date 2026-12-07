@@ -26,6 +26,28 @@ class ProbeTests(unittest.TestCase):
    self.assertNotEqual(failed.returncode, 0)
    self.assertEqual(failed.stdout, b'')
 
+ def test_ordinary_startup_retains_slow_core_observations(self):
+  with patch.object(p,'listener_ready',return_value=False), patch.object(p.time,'sleep') as sleep:
+   core=SimpleNamespace(poll=lambda:None)
+   from unittest.mock import Mock
+   box=Mock()
+   box.net.side_effect=[SimpleNamespace(stdout=b'111')]*28+[SimpleNamespace(stdout=b'0')]
+   self.assertTrue(p.ordinary_listener_ready(box,core))
+   self.assertEqual((box.net.call_count,sleep.call_count),(29,29))
+
+ def test_ordinary_startup_pidfd_fallback_and_exited_core(self):
+  from unittest.mock import Mock
+  box=Mock()
+  box.net.return_value=SimpleNamespace(stdout=b'0')
+  core=SimpleNamespace(pid=123,poll=lambda:None)
+  with patch.object(p.os,'pidfd_open',create=True,side_effect=PermissionError(p.errno.EPERM,'blocked')),patch.object(p.time,'sleep') as sleep:
+   self.assertTrue(p.ordinary_listener_ready(box,core))
+   self.assertEqual(box.net.call_count,1)
+   sleep.assert_not_called()
+  box.reset_mock()
+  self.assertFalse(p.ordinary_listener_ready(box,SimpleNamespace(poll=lambda:1)))
+  box.net.assert_not_called()
+
  def test_supervisor_sandbox_check_uses_allowed_upstream(self):
   cfg = p.preflight.parse_runtime_config(p.SANDBOX_CHECK_CONFIG)
   p.preflight.require_enabled_config(cfg)

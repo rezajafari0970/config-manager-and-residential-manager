@@ -89,6 +89,7 @@ type Classifier struct {
 	memory      map[string]Record
 	previous    map[string]Record
 	pending     map[string]*pendingLookup
+	exitLookups chan struct{}
 	prefixCache sync.Map
 }
 
@@ -98,7 +99,7 @@ func New(cache Cache) *Classifier {
 			return errors.New("untrusted redirect")
 		}
 		return nil
-	}}, Resolver: net.DefaultResolver, memory: map[string]Record{}, pending: map[string]*pendingLookup{}}
+	}}, Resolver: net.DefaultResolver, memory: map[string]Record{}, pending: map[string]*pendingLookup{}, exitLookups: make(chan struct{}, ExitLookupWorkers)}
 }
 func (c *Classifier) fetch(ctx context.Context, url string) ([]byte, error) {
 	req, e := http.NewRequestWithContext(ctx, "GET", url, nil)

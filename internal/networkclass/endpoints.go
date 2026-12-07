@@ -16,12 +16,23 @@ import (
 // Endpoints reads transport destinations, never display names, TLS SNI, Host,
 // DNS or routing destinations. Chained/unsupported transports fail closed.
 func Endpoints(raw []byte) ([]string, error) {
+	if err := admitEndpointProfile(raw); err != nil {
+		return nil, err
+	}
+	return admittedEndpoints(raw)
+}
+
+func admitEndpointProfile(raw []byte) error {
 	if len(raw) > 4<<20 {
-		return nil, errors.New("oversized endpoint")
+		return errors.New("oversized endpoint")
 	}
 	if protocolpolicy.Disabled("", raw) {
-		return nil, errors.New(protocolpolicy.Code)
+		return errors.New(protocolpolicy.Code)
 	}
+	return nil
+}
+
+func admittedEndpoints(raw []byte) ([]string, error) {
 	// Use the same JSON-envelope decoding rules as the transport driver, including
 	// base64/percent-wrapped JSON. Do not treat URI labels as endpoints.
 	decoded, err := probe.DecodeEnvelope(raw)

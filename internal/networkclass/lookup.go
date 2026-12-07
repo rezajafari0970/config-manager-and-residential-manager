@@ -37,7 +37,7 @@ func (c *Classifier) remember(key string, r Record) {
 	c.memory[key] = r
 }
 
-func (c *Classifier) get(ctx context.Context, key string) Record {
+func (c *Classifier) memoryRecord(key string) (Record, bool) {
 	c.mu.Lock()
 	r, ok := c.memory[key]
 	if !ok {
@@ -46,6 +46,11 @@ func (c *Classifier) get(ctx context.Context, key string) Record {
 		}
 	}
 	c.mu.Unlock()
+	return r, ok
+}
+
+func (c *Classifier) get(ctx context.Context, key string) Record {
+	r, ok := c.memoryRecord(key)
 	if ok || c.Cache == nil {
 		return r
 	}
@@ -175,6 +180,10 @@ func (c *Classifier) asn(ctx context.Context, ip netip.Addr) (Evidence, int64, e
 		data, _ := json.Marshal(ev)
 		return Record{Data: data, Expires: time.Now().Add(6 * time.Hour).UnixMilli()}
 	})
+	return decodeASN(ip, r)
+}
+
+func decodeASN(ip netip.Addr, r Record) (Evidence, int64, error) {
 	var ev Evidence
 	if json.Unmarshal(r.Data, &ev) != nil || ev.IP != ip.String() || len(ev.ASNs) == 0 || len(ev.ASNs) > 16 {
 		return Evidence{}, r.Expires, errors.New("ASN unavailable")

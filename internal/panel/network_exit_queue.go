@@ -10,7 +10,7 @@ import (
 )
 
 const networkExitPageSize = 32
-const networkExitWorkers = 3
+const networkExitWorkers = networkclass.ExitLookupWorkers
 
 type networkExitCursor struct {
 	hash   string

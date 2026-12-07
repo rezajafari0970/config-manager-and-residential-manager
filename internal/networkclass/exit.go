@@ -6,8 +6,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/netip"
+	"slices"
 	"sort"
-	"strconv"
+	"sync"
 	"time"
 )
 
@@ -62,33 +63,94 @@ func ValidExitObservations(version, status, encoded string) ([]ExitObservation, 
 	return rows, true
 }
 func validWitnesses(rows []ExitObservation) bool {
+	return len(witnessAddresses(rows)) > 0
+}
+
+// Validate each provider/wave slot and its canonical address before any lookup.
+func witnessAddresses(rows []ExitObservation) []netip.Addr {
 	if len(rows) < 2 || len(rows) > 6 {
-		return false
+		return nil
 	}
-	seen := map[string]bool{}
-	witnesses := map[string]bool{}
+	var seen [3][2]bool
+	var distinct int
+	ips := make([]netip.Addr, 0, len(rows))
 	for _, row := range rows {
-		if row.Provider != "ipify" && row.Provider != "amazon" && row.Provider != "ifconfig" {
-			return false
+		var provider int
+		switch row.Provider {
+		case "ipify":
+			provider = 0
+		case "amazon":
+			provider = 1
+		case "ifconfig":
+			provider = 2
+		default:
+			return nil
 		}
-		if row.Wave < 0 || row.Wave > 1 {
-			return false
+		if row.Wave < 0 || row.Wave > 1 || seen[provider][row.Wave] {
+			return nil
 		}
-		ip, e := netip.ParseAddr(row.IP)
-		if e != nil || !Public(ip) || ip.Unmap().String() != row.IP {
-			return false
+		ip, err := netip.ParseAddr(row.IP)
+		if err != nil || !Public(ip) || ip.Unmap().String() != row.IP {
+			return nil
 		}
-		key := row.Provider + "/" + strconv.Itoa(row.Wave)
-		if seen[key] {
-			return false
+		if seen[provider] == [2]bool{} {
+			distinct++
 		}
-		seen[key] = true
-		witnesses[row.Provider] = true
+		seen[provider][row.Wave] = true
+		if !slices.Contains(ips, ip) {
+			ips = append(ips, ip)
+		}
 	}
-	if len(witnesses) < 2 {
-		return false
+	if distinct < 2 {
+		return nil
 	}
-	return true
+	return ips
+}
+
+// ExitLookupWorkers limits concurrent origin lookups across all exit jobs.
+const ExitLookupWorkers = 3
+
+type exitOrigin struct {
+	ip       netip.Addr
+	evidence Evidence
+	until    int64
+	err      error
+}
+
+// All jobs share the existing exit worker budget. Cached results and a single
+// witnessed IP use the caller goroutine. Each cold unique IP has one lookup.
+func (c *Classifier) exitOrigins(ctx context.Context, ips []netip.Addr) []exitOrigin {
+	out := make([]exitOrigin, len(ips))
+	var jobs sync.WaitGroup
+	for i, ip := range ips {
+		row := &out[i]
+		row.ip = ip
+		if ctx.Err() != nil {
+			row.err = ctx.Err()
+			continue
+		}
+		if r, ok := c.memoryRecord("asn/" + ip.String()); ok && r.Expires > time.Now().UnixMilli() {
+			row.evidence, row.until, row.err = decodeASN(ip, r)
+			continue
+		}
+		select {
+		case <-ctx.Done():
+			row.err = ctx.Err()
+			continue
+		case c.exitLookups <- struct{}{}:
+		}
+		lookup := func() {
+			defer func() { <-c.exitLookups }()
+			row.evidence, row.until, row.err = c.asn(ctx, row.ip)
+		}
+		if len(ips) == 1 {
+			lookup()
+			continue
+		}
+		jobs.Go(lookup)
+	}
+	jobs.Wait()
+	return out
 }
 
 // ParseExitChecks reconstructs the bounded, receipt-safe witness fields.
@@ -162,18 +224,10 @@ func (c *Classifier) ClassifyExit(ctx context.Context, observations []ExitObserv
 func (c *Classifier) ClassifyExitWithPrior(ctx context.Context, observations []ExitObservation, previous []Evidence, previousUntil int64) ExitResult {
 	now := time.Now()
 	result := ExitResult{Status: "pending", Providers: []string{}, Evidence: []Evidence{}, Checked: now.UnixMilli(), Expires: now.Add(2 * time.Minute).UnixMilli()}
-	if !validWitnesses(observations) {
+	ips := witnessAddresses(observations)
+	if len(ips) == 0 {
 		return result
 	}
-	ips := map[netip.Addr]bool{}
-	for _, row := range observations {
-		ip, e := netip.ParseAddr(row.IP)
-		if e != nil || !Public(ip) {
-			return result
-		}
-		ips[ip.Unmap()] = true
-	}
-	// validWitnesses already bounds this set to six public IPs.
 	type voteKey struct {
 		provider   string
 		unknownASN int
@@ -196,8 +250,8 @@ func (c *Classifier) ClassifyExitWithPrior(ctx context.Context, observations []E
 			retryAt = at
 		}
 	}
-	for ip := range ips {
-		ev, until, err := c.asn(ctx, ip)
+	for _, origin := range c.exitOrigins(ctx, ips) {
+		ip, ev, until, err := origin.ip, origin.evidence, origin.until, origin.err
 		if err != nil {
 			retry(until)
 			ev, _ = retainedExitOrigin(ip, previous, previousUntil, now.UnixMilli())

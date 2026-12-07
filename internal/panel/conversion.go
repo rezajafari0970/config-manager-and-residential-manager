@@ -471,30 +471,9 @@ func (s *Store) CompleteProbe(ctx context.Context, r probe.Result) error {
 		}
 		// Reuse only a fresh receipt for byte-identical deterministic output,
 		// preserving its timestamp/expiry and recording the tested raw identity.
-		rows, err := tx.QueryContext(ctx, `SELECT p.hash,p.rule FROM template_preparations p JOIN conversion_jobs j ON j.hash=p.hash WHERE p.candidate_hash=? AND p.version=? AND p.hash!=? AND j.token='' AND p.engine=? AND EXISTS(SELECT 1 FROM conversion_inputs i WHERE i.hash=p.hash)`, ref.Hash, r.Version, r.Hash, func() string {
-			if r.Engine == "sing-box" {
-				return "sing-box"
-			}
-			return "xray"
-		}())
+		aliases, err := completionAliases(ctx, tx, ref.Hash, r.Version, r.Hash, engine)
 		if err != nil {
 			return err
-		}
-		var aliases [][2]string
-		for rows.Next() {
-			var a [2]string
-			if err = rows.Scan(&a[0], &a[1]); err != nil {
-				break
-			}
-			aliases = append(aliases, a)
-		}
-		rowErr := rows.Err()
-		rows.Close()
-		if err != nil {
-			return err
-		}
-		if rowErr != nil {
-			return rowErr
 		}
 		for _, a := range aliases {
 			if _, err = tx.ExecContext(ctx, `INSERT INTO conversion_results SELECT ?,candidate_hash,candidate_size,?,core,connection,code,tested,valid_until,runtime_hash,version,requires_connection FROM conversion_results WHERE hash=? ON CONFLICT(hash) DO UPDATE SET candidate_hash=excluded.candidate_hash,candidate_size=excluded.candidate_size,rule=excluded.rule,core=excluded.core,connection=excluded.connection,code=excluded.code,tested=excluded.tested,valid_until=excluded.valid_until,runtime_hash=excluded.runtime_hash,version=excluded.version,requires_connection=excluded.requires_connection`, a[0], a[1], r.Hash); err != nil {
@@ -510,6 +489,40 @@ func (s *Store) CompleteProbe(ctx context.Context, r probe.Result) error {
 	}
 	return tx.Commit()
 }
+
+// Old source spellings can render the same exact candidate. Check the indexed
+// candidate set before preparing the ownership view on the shared writer.
+const completionAliasFrom = ` FROM template_preparations p JOIN conversion_jobs j ON j.hash=p.hash
+ WHERE p.candidate_hash=? AND p.version=? AND p.hash!=? AND j.token='' AND p.engine=?`
+
+func completionAliases(ctx context.Context, tx *sql.Tx, candidate, version, raw, engine string) ([][2]string, error) {
+	const scopedLimit = 32
+	var count int
+	if err := tx.QueryRowContext(ctx, "SELECT count(*) FROM (SELECT 1"+completionAliasFrom+" LIMIT ?)", candidate, version, raw, engine, scopedLimit+1).Scan(&count); err != nil || count == 0 {
+		return nil, err
+	}
+	// Check the same ownership policy per hash for a short list. For a broad
+	// fan-out, materialize fleet-wide vetoes once using the authoritative view.
+	owner := "EXISTS(SELECT 1 FROM conversion_inputs i WHERE i.hash=p.hash)"
+	if count <= scopedLimit {
+		owner = currentPreparationOwner("p.hash")
+	}
+	rows, err := tx.QueryContext(ctx, "SELECT p.hash,p.rule"+completionAliasFrom+" AND "+owner, candidate, version, raw, engine)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var aliases [][2]string
+	for rows.Next() {
+		var pair [2]string
+		if err := rows.Scan(&pair[0], &pair[1]); err != nil {
+			return nil, err
+		}
+		aliases = append(aliases, pair)
+	}
+	return aliases, rows.Err()
+}
+
 func (s *Store) ProbeWorker(ctx context.Context) (probe.WorkerStatus, error) {
 	var v probe.WorkerStatus
 	e := s.read(ctx).QueryRowContext(ctx, "SELECT status,code,version,active,heartbeat FROM conversion_worker WHERE id=1").Scan(&v.Status, &v.Code, &v.Version, &v.Active, &v.Heartbeat)

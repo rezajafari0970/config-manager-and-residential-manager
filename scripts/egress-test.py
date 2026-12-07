@@ -196,6 +196,18 @@ class IPv6EchoContracts(unittest.TestCase):
      self.assertEqual(sent[1],b'\x05\x01\x00'+session.socks_target(domain)+b'\x01\xbb')
      for request in sent[2:]:self.assertIn(b'\r\nHost: '+domain.encode()+b'\r\n',request)
 class PerformanceContracts(unittest.TestCase):
+ def test_registry_only_import_does_not_load_session_trust_roots(self):
+  import ssl
+  from unittest.mock import patch
+  with patch.object(ssl,'create_default_context',wraps=ssl.create_default_context) as create:
+   isolated=load('egress_tls_fixture','egress-session.py')
+   isolated.target_registry()
+   create.assert_not_called()
+   context=isolated.tls_context()
+   self.assertIs(isolated.tls_context(),context)
+   self.assertEqual(context.verify_mode,ssl.CERT_REQUIRED)
+   self.assertTrue(context.check_hostname)
+   create.assert_called_once_with()
  def test_safe_repeated_nonframing_header(self):
   async def check():
    r=asyncio.StreamReader();r.feed_data(b'HTTP/1.1 200 OK\r\nSet-Cookie: a=b\r\nSet-Cookie: c=d\r\nContent-Length: 0\r\n\r\n');r.feed_eof()
@@ -289,7 +301,7 @@ class DispatchContracts(unittest.TestCase):
     self.assertEqual(report['code'],expected)
     self.assertEqual([attempt['code'] for attempt in report['attempts']],[expected])
     self.assertEqual(report['samples'],[]);self.assertEqual(report['checks'],[])
-    dns.assert_not_called();box.launch.assert_not_called()
+    dns.assert_not_called();pool.lease.assert_not_called();box.launch.assert_not_called()
  def test_missing_exact_listener_is_one_preflight_result(self):
   import base64,contextlib,types
   from unittest.mock import Mock,patch
@@ -311,7 +323,7 @@ class DispatchContracts(unittest.TestCase):
      report=driver.investigate(req,types.SimpleNamespace(prefix='cgt'),pool)
     self.assertEqual([a['code'] for a in report['attempts']],[expected]);self.assertEqual(report['code'],expected)
     self.assertFalse(any(report[k] for k in ('checks','samples','delivery','health','evidence')))
-    box.launch.assert_not_called();box.net.assert_not_called()
+    pool.lease.assert_not_called();box.launch.assert_not_called();box.net.assert_not_called()
  def test_failed_firewall_update_is_never_cached(self):
   original=driver.lab.Sandbox.policy;calls=[]
   def policy(box,resolved):

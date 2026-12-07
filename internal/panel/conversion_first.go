@@ -268,13 +268,14 @@ ORDER BY receipt.tested,receipt.hash LIMIT 1`
 // maintenance jobs. When a raw has no receipt, rank just the missing raws,
 // retaining the EXACT same source-turn and FIFO clocks as the full selector.
 // All alias and ownership exclusions are checked again by the writer.
+// Check the receipt before fetching queue and FIFO rows for the few survivors.
 // The presence of an expired lease defers to the authoritative selector,
 // which always reclaims interrupted work before issuing a fresh lease.
 const ordinaryFastUnmeasuredFirst = `
 SELECT j.hash FROM conversion_jobs j
-JOIN conversion_ready_queue i ON i.hash=j.hash
-JOIN conversion_schedule fifo ON fifo.hash=j.hash
 LEFT JOIN conversion_results receipt ON receipt.hash=j.hash
+CROSS JOIN conversion_ready_queue i ON i.hash=j.hash
+CROSS JOIN conversion_schedule fifo ON fifo.hash=j.hash
 WHERE j.token='' AND (j.next_run<=?1 OR j.version!=?2)
  AND (
    receipt.hash IS NULL OR

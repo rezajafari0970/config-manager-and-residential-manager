@@ -5,6 +5,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -176,7 +177,8 @@ func (q *admittedQueue) Claim(ctx context.Context) (*probe.Job, error) {
 
 type helperResult struct {
 	probe.Attempt
-	Attempts []probe.Attempt `json:"attempts"`
+	Attempts       []probe.Attempt `json:"attempts"`
+	CleanupReceipt string          `json:"cleanup_receipt"`
 }
 
 // The panel grants two minutes at claim/renewal. Use the local request start
@@ -246,7 +248,8 @@ func execute(ctx context.Context, c client, helper, core string, slot int, j pro
 		deadline := time.Duration(len(p.Candidates)*(155+3*j.Settings.TimeoutSeconds)) * time.Second
 		jobCtx, cancel := context.WithTimeout(ctx, deadline)
 		defer cancel()
-		input, _ := json.Marshal(map[string]any{"plan": p, "timeout": j.Settings.TimeoutSeconds})
+		challenge := rand.Text()
+		input, _ := json.Marshal(map[string]any{"plan": p, "timeout": j.Settings.TimeoutSeconds, "cleanup_challenge": challenge})
 		runID := repair.Digest([]byte(j.Token))[:6]
 		command := exec.CommandContext(jobCtx, "/usr/bin/python3", helper, "--core", core, "--slot", fmt.Sprint(slot), "--run-id", runID)
 		command.Stdin = bytes.NewReader(input)
@@ -256,7 +259,8 @@ func execute(ctx context.Context, c client, helper, core string, slot int, j pro
 		command.Stderr = io.Discard
 		e := command.Run()
 		var h helperResult
-		if e == nil && json.Unmarshal(out.Bytes(), &h) == nil && h.Code != "" {
+		validReply := e == nil && json.Unmarshal(out.Bytes(), &h) == nil && h.Code != ""
+		if validReply {
 			r.Attempt = h.Attempt
 			if r.Engine == "sing-box" {
 				r.CoreSHA256 = native.NativeSHA
@@ -275,7 +279,9 @@ func execute(ctx context.Context, c client, helper, core string, slot int, j pro
 				r.Code = "probe_job_timeout"
 			}
 		}
-		{
+		// Only the trusted supervisor can confirm that this exact run left no
+		// resources. Legacy, interrupted, or incomplete cleanups get a fresh sweep.
+		if !validReply || jobCtx.Err() != nil || h.CleanupReceipt != fmt.Sprintf("%s:crw%s%x", challenge, runID, 8192+slot) {
 			cleanCtx, stop := context.WithTimeout(context.Background(), 20*time.Second)
 			cleanup := exec.CommandContext(cleanCtx, "/usr/bin/python3", helper, "--cleanup-slot", fmt.Sprint(slot), "--cleanup-run", runID)
 			cleanup.Stdout = io.Discard

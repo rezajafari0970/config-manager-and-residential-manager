@@ -11,6 +11,8 @@ lab=module('egress_lab','live-probe.py');scope=module('egress_scope','egress-pre
 exit_network=module('egress_network','egress-network.py')
 engines=module('egress_engines','egress-engines.py')
 ENGINES=engines.builtin_engines(lab,scope)
+# These short-lived built-in helpers use only Python's standard library.
+def helper_command(name):return ['/usr/bin/python3','-I','-S',str(HERE/name)]
 core_order=engines.xray_candidates
 def required_engine(name):
  if not isinstance(name,str) or name not in ENGINES:
@@ -37,7 +39,7 @@ class EgressBox(lab.Sandbox):
    (parent/'cgroup.subtree_control').write_text('+memory +pids +cpu')
   self.cg=parent/self.name;self.policy_key=None
  def network_command(self):return ['/usr/bin/nsenter','--net=/run/netns/'+self.name,'--']
- def launch_command(self):return ['/usr/bin/python3',str(HERE/'egress-launch.py'),str(self.cg)]
+ def launch_command(self):return helper_command('egress-launch.py')+[str(self.cg)]
  def policy(self,resolved):
   key=json.dumps(resolved,sort_keys=True,separators=(',',':'))
   if key==getattr(self,'policy_key',None):return
@@ -128,14 +130,14 @@ def observe_slot_pressure(box,attempt):
 
 def diagnostic_delivery(box,variant,targets,timeout):
  try:
-  q=box.net(['/usr/bin/python3',str(HERE/'egress-delivery.py')],input=json.dumps(dict(variant=variant,targets=targets,timeout=timeout)).encode(),timeout=timeout+3)
+  q=box.net(helper_command('egress-delivery.py'),input=json.dumps(dict(variant=variant,targets=targets,timeout=timeout)).encode(),timeout=timeout+3)
   result=json.loads(q.stdout)
   if not isinstance(result,dict):raise ValueError('delivery_contract')
   return result
  except Exception:return dict(version='ads-delivery.v1',variant=variant,at=int(time.time()*1000),assets=[])
 def scheduled_health_sample(box,variant):
  try:
-  q=box.net(['/usr/bin/python3',str(HERE/'egress-health.py')],timeout=11)
+  q=box.net(helper_command('egress-health.py'),timeout=11)
   sample=json.loads(q.stdout)
   if sample.get('version')!='ads-health.v1' or sample.get('host_control') is not False:raise ValueError('health_contract')
   return {**sample,'variant':variant}
@@ -154,7 +156,7 @@ def cached_delivery_control(prefix,targets):
    if old['key']==key and 0<=age<ttl:return old['value']
   except Exception:pass
   try:
-   q=subprocess.run(['/usr/bin/python3',str(HERE/'egress-delivery.py')],input=json.dumps(dict(targets=targets,host_control=True,timeout=3)).encode(),capture_output=True,timeout=6)
+   q=subprocess.run(helper_command('egress-delivery.py'),input=json.dumps(dict(targets=targets,host_control=True,timeout=3)).encode(),capture_output=True,timeout=6)
    value=json.loads(q.stdout);tmp=path.with_suffix('.tmp');tmp.write_text(json.dumps(dict(key=key,value=value)));tmp.chmod(0o600);tmp.replace(path);return value
   except Exception:return None
 def overlap_assessment(observe, delivery, health=None):
@@ -173,19 +175,7 @@ def observation_budget(req):
  # The first discovery pass can settle a slow valid route in waves 2 and 3.
  # Return wave count, first-wave timeout and later-wave timeout (seconds).
  return (3,8,8) if req.get('discovery') or req.get('deep') else (3,3,8)
-def listener_ready(box, process):
- # Enter this slot's network namespace once for the complete local readiness
- # check. A pidfd identifies this exact launched process and wakes the helper
- # immediately on exit, even if a PID is subsequently reused.
- if process.poll() is not None:return False
- try:exit_fd=os.pidfd_open(process.pid)
- except ProcessLookupError:return False
- try:
-  result=box.net(['/usr/bin/python3','-I','-S',str(HERE/'egress-listener.py'),str(exit_fd)],
-                 pass_fds=(exit_fd,),timeout=63)
- finally:
-  os.close(exit_fd)
- return result.stdout.strip()==b'ready' and process.poll() is None
+listener_ready = lab.listener_ready
 
 def investigate(req,args,pool=None):
  if pool is None:
@@ -205,26 +195,35 @@ def investigate(req,args,pool=None):
   at=time.monotonic();attempt_started=int(time.time()*1000);attempt={'resource_pressure':False,'monitored':False};completed=False;checks=[];samples=[];health=[];delivery=[];code='core_unavailable';stages={};checkpoint=at
   def mark(name):
    nonlocal checkpoint
-   current=time.monotonic();stages[name]=(current-checkpoint)*1000;checkpoint=current
+   current=time.monotonic();stages[name]=stages.get(name,0)+(current-checkpoint)*1000;checkpoint=current
   try:
    pool.verify(path,pin);mark('pin')
-   with pool.lease(path,plan['driver']) as box, observe_slot_pressure(box,attempt):
-    mark('namespace')
+   with contextlib.ExitStack() as lease:
+    box=None
     for v in plan['variants']:
      data=base64.b64decode(v['config'],validate=True)
      if len(data)>8*1024*1024 or lab.digest(data)!=v['hash']:raise ValueError('variant_hash_mismatch')
-     config=lab.preflight.parse_runtime_config(data);box.policy({})
+     config=lab.preflight.parse_runtime_config(data)
+     if box is not None:box.policy({})
      # Successful isolated runtime startup validates the exact bytes too. Avoid
      # spawning an identical -test core before every actual launch.
      check=dict(name=v['name'],hash=v['hash'],runtime_hash='',core=False,code='runtime_pending');checks.append(check)
-     resolved,_=runtime(config,plan['driver']);body=data;box.resolved=resolved;box.policy(resolved);check['runtime_hash']=lab.digest(body);mark(v['name']+'_resolve')
-     ready=listener_ready(box,box.launch(body))
+     resolved,_=runtime(config,plan['driver'])
+     # Preflight uses the supervisor's resolver. A rejected first variant
+     # needs no namespace, process or firewall. A running core still belongs
+     # to one monitored lease that tears down both variants before reuse.
+     if box is None:
+      mark(v['name']+'_resolve')
+      box=lease.enter_context(pool.lease(path,plan['driver']))
+      lease.enter_context(observe_slot_pressure(box,attempt));mark('namespace')
+     box.resolved=resolved;box.policy(resolved);check['runtime_hash']=v['hash'];mark(v['name']+'_resolve')
+     ready=listener_ready(box,box.launch(data))
      mark(v['name']+'_ready')
      if not ready:
       code=lab.classify(box.logs(),'runtime_start_failed');check.update(core=False,code=code);break
      check.update(core=True,code='exact_runtime_started')
      def observe(start,waves,timeout):
-      result=box.net(['/usr/bin/python3',str(HERE/'egress-session.py')],input=json.dumps({'targets':targets,'variant':v['name'],'timeout':timeout,'first_timeout':first_timeout,'start_wave':start,'waves':waves,'sequential':sequential,'adaptive':not discovery}).encode(),timeout=scheduling.session_deadline(base_targets,waves,timeout,sequential,conditional_controls))
+      result=box.net(helper_command('egress-session.py'),input=json.dumps({'targets':targets,'variant':v['name'],'timeout':timeout,'first_timeout':first_timeout,'start_wave':start,'waves':waves,'sequential':sequential,'adaptive':not discovery}).encode(),timeout=scheduling.session_deadline(base_targets,waves,timeout,sequential,conditional_controls))
       if len(result.stdout)>131072:raise ValueError('session_output_limit')
       rows=json.loads(result.stdout)
       if not isinstance(rows,list) or not min(waves,2)*base_targets<=len(rows)<=waves*len(targets):raise ValueError('session_contract')

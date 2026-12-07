@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Trusted one-job adapter. Payload only on stdin; receipts never contain secrets."""
-import hashlib, fcntl, argparse, threading, time, signal, base64, contextlib, importlib.util, json, os, pathlib, re, shutil, stat, subprocess, sys, tempfile, uuid
+import hashlib, fcntl, argparse, threading, time, signal, select, base64, contextlib, importlib.util, json, os, pathlib, re, shutil, stat, subprocess, sys, tempfile, uuid
 
 HERE=pathlib.Path(__file__).resolve().parent
 spec=importlib.util.spec_from_file_location('probe_sandbox',HERE/'live-probe.py')
@@ -28,28 +28,48 @@ def pinned_core(path, expected, cache_dir=None):
         return (after.st_dev, after.st_ino, after.st_size, after.st_ctime_ns) == (
             before.st_dev, before.st_ino, before.st_size, before.st_ctime_ns)
 
-def validate_client(box, data, core):
-    """Build the exact exported bytes in the existing sandbox, before networking.
+def wait_client_build(process, timeout):
+    # A pidfd becomes readable on exit. Timed Popen.wait on Linux can sleep
+    # another 50ms per short build after the core has already finished.
+    if hasattr(os, 'pidfd_open'):
+        try:
+            fd = os.pidfd_open(process.pid)
+        except OSError:
+            pass  # Older kernels or a restricted supervisor.
+        else:
+            try:
+                deadline = time.monotonic() + timeout
+                poller = select.poll()
+                poller.register(fd, select.POLLIN)
+                if not poller.poll(timeout * 1000):
+                    raise subprocess.TimeoutExpired(process.args, timeout)
+                return process.wait(timeout=max(0, deadline - time.monotonic()))
+            finally:
+                os.close(fd)
+    return process.wait(timeout=timeout)
 
-    Return a bounded diagnostic, never raw logs/endpoints. A successful build
-    proves syntax/core compatibility only. Never rewrite security or credentials.
-    """
+def validate_client(box, data, core):
+    """Start a syntax-only batch in a compartment with closed egress."""
+    box.stop()
+    box.policy({})
+    return check_client_build(box, data, core)
+
+def check_client_build(box, data, core):
+    """Build exact bytes under the installed closed policy; destroy each process."""
     previous = box.core
     result = {'core':'blocked','connection':'not_run','code':'client_core_infrastructure_error',
               'runtime_sha256':'','endpoints_passed':0}
     try:
-        box.stop()
         box.core = pathlib.Path(core).resolve()
-        box.policy({})
         process = box.launch(data, True)
         try:
-            process.wait(timeout=15)
+            wait_client_build(process, 15)
         except subprocess.TimeoutExpired:
             result['code'] = 'client_core_validation_timeout'
             return result
-        log = box.logs()
         if process.returncode == 0:
             return None
+        log = box.logs()
         if process.returncode < 0 or not log.startswith(b'Xray '):
             return result
         code = lab.classify(log, 'client_core_incompatible')
@@ -92,17 +112,34 @@ def attempt_score(result,candidate):
 
 def cleanup(slot=None,runid=None):
     names=set()
-    folders=['/run/netns','/sys/fs/cgroup','/dev/shm']
-    for folder in folders:
-        for p in pathlib.Path(folder).glob(PREFIX+'*'):
-            name=p.name.split('-')[0]
-            if OWN.fullmatch(name) and (slot is None or name.endswith(format(8192+slot,'x'))) and (runid is None or name.startswith(PREFIX+runid)):names.add(name)
+    inventory_complete = True
+    scope = PREFIX + runid + format(8192 + slot, 'x') if slot is not None and runid is not None else None
+    if scope:
+        for suffix in ('h', 'p'):
+            try:
+                os.lstat('/sys/class/net/' + scope + suffix)
+            except FileNotFoundError:
+                continue
+            names.add(scope)
+    for folder in ('/run/netns', '/sys/fs/cgroup', '/dev/shm'):
+        try:
+            with os.scandir(folder) as entries:
+                for entry in entries:
+                    name = entry.name.split('-', 1)[0]
+                    if OWN.fullmatch(name) and (slot is None or name.endswith(format(8192 + slot, 'x'))) and (runid is None or name.startswith(PREFIX + runid)):
+                        names.add(name)
+        except FileNotFoundError:
+            if folder != '/run/netns':
+                inventory_complete = False
     # Covers crashes between NAT-table creation and namespace registration.
     r=subprocess.run([lab.NFT,'-j','list','tables'],capture_output=True)
-    if r.returncode==0:
-        for item in json.loads(r.stdout).get('nftables',[]):
+    tables = json.loads(r.stdout).get('nftables') if r.returncode == 0 else None
+    if isinstance(tables, list):
+        for item in tables:
             t=item.get('table',{});name=t.get('name','')
             if t.get('family') in ('ip','inet') and OWN.fullmatch(name) and (slot is None or name.endswith(format(8192+slot,'x'))) and (runid is None or name.startswith(PREFIX+runid)):names.add(name)
+        if scope and inventory_complete and not names:
+            return scope
     for name in names:
         groups = [pathlib.Path('/sys/fs/cgroup')/name]
         for cg in groups:
@@ -135,11 +172,13 @@ def measure_candidate(box,candidate,timeout,args,native,session_check):
         else:
             client_failure=validate_client(box,data,args.client_core)
             if client_failure is None:
+                # No endpoint policy is opened until run_target. Every build uses
+                # the same closed namespace and a freshly sandboxed process.
                 seen_variants={lab.digest(data)}
                 for variant in app.variants(data):
                     if lab.digest(variant) in seen_variants:continue
                     seen_variants.add(lab.digest(variant))
-                    client_failure=validate_client(box,variant,args.client_core)
+                    client_failure=check_client_build(box,variant,args.client_core)
                     if client_failure is not None:
                         client_failure["code"]="app_transform_core_rejected"
                         break
@@ -148,7 +187,7 @@ def measure_candidate(box,candidate,timeout,args,native,session_check):
             else:
                 # Both official cores must build the exact output. Real traffic
                 # runs on the core actually bundled with the target Android app.
-                latest_failure=validate_client(box,data,args.core)
+                latest_failure=check_client_build(box,data,args.core)
                 if latest_failure is not None:
                     r=latest_failure
                 else:
@@ -251,7 +290,10 @@ def main(session_check=None,verify_raw=None,inspect_session=None,first_profile=N
                 if best is None or score>best_score:best=r;best_score=score
                 if r['connection']=='passed' and r.get('code') in ('https_payload_verified','passed'):break
                 if False:break
-        print(json.dumps(best|{'attempts':rows}))
-    finally:cleanup(args.slot,runid)
+    finally:
+        cleaned_scope = cleanup(args.slot, runid)
+    challenge = request.get('cleanup_challenge')
+    receipt = f'{challenge}:{cleaned_scope}' if challenge and cleaned_scope else None
+    print(json.dumps(best | {'attempts': rows, 'cleanup_receipt': receipt}))
 
 if __name__=='__main__':main()

@@ -2,6 +2,7 @@ package networkclass
 
 import (
 	"encoding/base64"
+	"slices"
 	"testing"
 )
 
@@ -34,7 +35,13 @@ func TestLiteralIPv6ConfiguredAddressOnly(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			if got := LiteralIPv6([]byte(c.raw)); got != c.want {
+			b := []byte(c.raw)
+			hosts, ipv6 := ConfiguredEndpoints(b)
+			expected, _ := Endpoints(b)
+			if ipv6 != c.want || !slices.Equal(hosts, expected) {
+				t.Fatalf("combined endpoints = %v IPv6 = %v; want %v, %v", hosts, ipv6, expected, c.want)
+			}
+			if got := LiteralIPv6(b); got != c.want {
 				t.Fatalf("got %v want %v", got, c.want)
 			}
 		})

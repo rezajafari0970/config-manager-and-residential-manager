@@ -9,6 +9,7 @@ spec=importlib.util.spec_from_file_location('driver',ROOT/'scripts/probe-one.py'
 driver=importlib.util.module_from_spec(spec);spec.loader.exec_module(driver)
 
 class FakeBox:
+    pid=-1  # Synthetic process has no kernel pidfd.
     def __init__(self,rc=0,log=b'Xray synthetic',timeout=False):
         self.core=pathlib.Path('/original');self.returncode=rc;self.log=log
         self.timeout=timeout;self.data=None;self.stops=0
@@ -43,6 +44,41 @@ class ClientGateTest(unittest.TestCase):
                 core.chmod(0o644)
                 core.write_bytes(b'modified')
                 self.assertFalse(driver.pinned_core(core, expected))
+    def test_syntax_builds_share_only_closed_egress(self):
+        class TraceBox(FakeBox):
+            def __init__(self):
+                super().__init__()
+                self.events=[]
+            def policy(self,value):
+                self.events.append(('policy',value))
+                super().policy(value)
+            def launch(self,data,test):
+                self.events.append(('launch',self.core,data))
+                return super().launch(data,test)
+        box=TraceBox()
+        args=SimpleNamespace(core='/latest',client_core='/bundled')
+        data=json.dumps({'inbounds':[],'outbounds':[],'routing':{}},indent=2).encode()
+        candidate={'config':driver.base64.b64encode(data).decode(),'sha256':driver.lab.digest(data)}
+        runtime={'core':'passed','connection':'failed','code':'synthetic'}
+        with patch.object(driver,'run_target',return_value=runtime) as run:
+            result=driver.measure_candidate(box,candidate,5,args,False,None)
+        self.assertEqual(result['evidence']['app_import_contract'],'passed')
+        run.assert_called_once()
+        builds=list(dict.fromkeys([data,*driver.app.variants(data)]))
+        self.assertEqual(box.events,[('policy',{})]+[('launch',pathlib.Path('/bundled'),b) for b in builds]+[('launch',pathlib.Path('/latest'),data)])
+        with patch.object(box,'policy',side_effect=OSError('synthetic')), patch.object(box,'launch') as launch:
+            result=driver.measure_candidate(box,candidate,5,args,False,None)
+            launch.assert_not_called()
+            self.assertEqual(result['code'],'probe_infrastructure_error')
+    def test_bounded_real_child_exit_and_timeout(self):
+        with subprocess.Popen(['/bin/sh','-c','exit 7']) as child:
+            self.assertEqual(driver.wait_client_build(child,2),7)
+        with subprocess.Popen(['/bin/sleep','5']) as child:
+            try:
+                with self.assertRaises(subprocess.TimeoutExpired):
+                    driver.wait_client_build(child,0.02)
+            finally:
+                child.kill()
     def test_exact_bytes_no_repair_and_restore(self):
         body=b'{"security":"none","private-fixture":"unchanged"}'
         box=FakeBox()

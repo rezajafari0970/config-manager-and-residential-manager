@@ -11,10 +11,10 @@ import sys
 RETRY_DELAYS_MS = (25, 50, 75) + (106,) * 25 + (100, 100)
 
 
-def is_ready(exit_fd, port=10808):
+def is_ready(exit_fd, port=10808, delays=RETRY_DELAYS_MS):
     exited = select.poll()
     exited.register(exit_fd, select.POLLIN)
-    for delay_ms in RETRY_DELAYS_MS:
+    for delay_ms in delays:
         if exited.poll(0):
             return False
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
@@ -28,5 +28,6 @@ def is_ready(exit_fd, port=10808):
 
 
 if __name__ == "__main__":
-    print("ready" if is_ready(int(sys.argv[1])) else "closed")
+    delays = (25, 50, 75, 0) if sys.argv[2:] == ["--early"] else RETRY_DELAYS_MS
+    print("ready" if is_ready(int(sys.argv[1]), delays=delays) else "closed")
 
